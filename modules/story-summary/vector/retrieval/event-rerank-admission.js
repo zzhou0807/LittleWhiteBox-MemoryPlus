@@ -6,6 +6,7 @@ import {
     selectTemporalFloorWinners,
     TEMPORAL_PROTECTION_POLICY,
 } from './temporal-turn-carrier.js';
+import { HYBRID_EVENT_MAX, hybridEventRankingScore } from './hybrid-event-recall.js';
 
 export const EVENT_RERANK_CANDIDATE_MAX = 60;
 
@@ -20,6 +21,8 @@ function emptyTemporalStats(candidates, tail) {
         exactTimeReservedCount: 0,
         exactTimeOverflowCount: 0,
         exactTimeForcedCount: 0,
+        hybridReservedCount: candidates.filter(item => item?._hybridSupplement).length,
+        hybridForcedCount: 0,
     };
 }
 
@@ -46,14 +49,19 @@ export function selectEventRerankCandidates(source, options = {}) {
             item,
             sourceIndex,
             score: Number.isFinite(item?.similarity)
-                ? item.similarity
+                ? hybridEventRankingScore(item)
                 : Number.NEGATIVE_INFINITY,
             exactTimeFloors: matchingEventTemporalFloors(item.event, exactTimeFloors),
         }))
         .sort((left, right) => right.score - left.score || left.sourceIndex - right.sourceIndex);
     const selected = ranked.slice(0, EVENT_RERANK_CANDIDATE_MAX);
     const selectedIds = new Set(selected.map(row => row.item.event.id));
-    const exactTimeRows = ranked.filter(row => row.exactTimeFloors.length > 0);
+    const exactTimeRows = ranked.filter(row => row.exactTimeFloors.length > 0)
+        .sort((left, right) => {
+            const leftScore = Number.isFinite(left.item?.similarity) ? left.item.similarity : Number.NEGATIVE_INFINITY;
+            const rightScore = Number.isFinite(right.item?.similarity) ? right.item.similarity : Number.NEGATIVE_INFINITY;
+            return rightScore - leftScore || left.sourceIndex - right.sourceIndex;
+        });
     const exactTimeWinners = selectTemporalFloorWinners(
         exactTimeRows,
         row => row.exactTimeFloors,
@@ -82,6 +90,21 @@ export function selectEventRerankCandidates(source, options = {}) {
         exactTimeForcedCount++;
     }
 
+    const hybridProtected = ranked.filter(row => row.item?._hybridSupplement).slice(0, HYBRID_EVENT_MAX);
+    const hybridIds = new Set(hybridProtected.map(row => row.item.event.id));
+    let hybridForcedCount = 0;
+    for (const row of hybridProtected) {
+        if (selectedIds.has(row.item.event.id)) continue;
+        let replaceIndex = selected.length - 1;
+        while (replaceIndex >= 0 && (exactTimeIds.has(selected[replaceIndex].item.event.id)
+            || hybridIds.has(selected[replaceIndex].item.event.id))) replaceIndex--;
+        if (replaceIndex < 0) break;
+        selectedIds.delete(selected[replaceIndex].item.event.id);
+        selected[replaceIndex] = row;
+        selectedIds.add(row.item.event.id);
+        hybridForcedCount++;
+    }
+
     selected.sort((left, right) => right.score - left.score || left.sourceIndex - right.sourceIndex);
     const candidates = selected.map(row => row.item);
     const candidateSet = new Set(candidates);
@@ -95,5 +118,7 @@ export function selectEventRerankCandidates(source, options = {}) {
         exactTimeReservedCount: exactTimeProtected.length,
         exactTimeOverflowCount: Math.max(0, exactTimeWinners.length - exactTimeProtected.length),
         exactTimeForcedCount,
+        hybridReservedCount: hybridProtected.filter(row => selectedIds.has(row.item.event.id)).length,
+        hybridForcedCount,
     };
 }

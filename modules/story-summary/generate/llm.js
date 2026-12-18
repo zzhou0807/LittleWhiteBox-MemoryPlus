@@ -472,3 +472,76 @@ export async function generateSummary(options) {
         signal?.removeEventListener?.('abort', handleAbort);
     }
 }
+
+async function waitForPlotResponse(promise, signal) {
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+        onAbort = () => reject(new Error('plot_transport_aborted'));
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+        return await Promise.race([promise, aborted]);
+    } finally {
+        signal.removeEventListener('abort', onAbort);
+    }
+}
+
+export async function generatePlotCompletion({ messages, llmApi = {}, genParams = {}, useStream = true, timeout = SUMMARY_GENERATION_TIMEOUT_MS, signal = null }) {
+    const request = { cancelled: false, abortController: null, streamingMod: null };
+    const timeoutValue = Number(timeout);
+    const deadlineMs = Number.isFinite(timeoutValue) && timeoutValue > 0 ? Math.min(SUMMARY_GENERATION_TIMEOUT_MS, timeoutValue) : SUMMARY_GENERATION_TIMEOUT_MS;
+    const deadline = createTimeoutSignal(deadlineMs);
+    const abortTransport = () => request.abortController?.abort();
+    deadline.signal.addEventListener('abort', abortTransport);
+    const handleAbort = () => { cancelRequest(request); deadline.controller.abort(); };
+    if (signal?.aborted) handleAbort();
+    else signal?.addEventListener?.('abort', handleAbort, { once: true });
+    try {
+        if (request.cancelled) throw createSummaryGenerationCancelledError();
+        if (!Array.isArray(messages) || !messages.length) throw new Error('剧情讨论内容为空');
+        const safeMessages = messages.map(message => ({ role: message.role, content: message.content }));
+        const run = async () => {
+            if (shouldUseHostGeneration(llmApi)) {
+                return callHostSummaryGeneration(
+                    { topMessages: safeMessages, bottomMessages: [] }, llmApi, genParams, useStream, deadlineMs, request,
+                );
+            }
+            const streamingMod = getStreamingModule();
+            if (typeof streamingMod?.callAPI !== 'function') throw new Error('生成模块不支持独立剧情讨论');
+            const apiOptions = {};
+            if (llmApi.provider && llmApi.provider !== 'st') {
+                const mappedApi = PROVIDER_MAP[normalizeSummaryProvider(llmApi.provider)];
+                if (mappedApi) {
+                    apiOptions.api = mappedApi;
+                    if (llmApi.url) apiOptions.apiurl = resolveApiBaseUrl(llmApi.url, getDefaultApiPrefix(llmApi.provider));
+                    if (llmApi.key) apiOptions.apipassword = llmApi.key;
+                    if (llmApi.model) apiOptions.model = llmApi.model;
+                }
+            }
+            for (const key of ['temperature', 'top_p', 'top_k', 'presence_penalty', 'frequency_penalty']) {
+                if (genParams[key] != null) apiOptions[key] = genParams[key];
+            }
+            const response = await streamingMod.callAPI({ messages: safeMessages, apiOptions }, deadline.signal, !!useStream);
+            if (!useStream) return String(response || '');
+            let output = '';
+            for await (const chunk of response) {
+                if (deadline.signal.aborted) break;
+                output = mergeStreamText(output, chunk);
+            }
+            return output;
+        };
+        const output = await waitForPlotResponse(run(), deadline.signal);
+        if (request.cancelled) throw createSummaryGenerationCancelledError();
+        if (deadline.isTimedOut()) throw new Error('生成超时');
+        return output;
+    } catch (error) {
+        if (request.cancelled) throw createSummaryGenerationCancelledError();
+        if (deadline.isTimedOut()) throw new Error('生成超时');
+        throw error;
+    } finally {
+        deadline.signal.removeEventListener('abort', abortTransport);
+        deadline.cleanup();
+        signal?.removeEventListener?.('abort', handleAbort);
+    }
+}

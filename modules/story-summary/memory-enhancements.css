@@ -78,10 +78,45 @@
 .memory-injection-preview:empty { display: none; }
 #editor-struct [hidden] { display: none !important; }
 #editor-struct :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.plot-entry { flex: 0 0 auto; }
+.plot-entry-count { margin-top: 8px; }
+.plot-modal-box { width: min(960px, 96vw); max-width: 960px; }
+.plot-close { font-size: 25px; line-height: 1; }
+#plot-app { display: grid; gap: 16px; }
+#plot-app [hidden] { display: none !important; }
+#plot-app :focus-visible, .plot-entry :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+#plot-app h3 { color: var(--txt); font-size: .94rem; }
+.plot-intro { color: var(--txt2); font-size: .82rem; line-height: 1.7; }
+.plot-status { margin: 0; overflow-wrap: anywhere; }
+.plot-status:empty { display: none; }
+.plot-status.error, .plot-form-error { color: var(--hl2); }
+.plot-section { display: grid; gap: 10px; padding: 15px; border: 1px solid var(--bdr); border-radius: 10px; background: var(--bg2); min-width: 0; }
+.plot-section-head, .plot-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.plot-transcript { display: grid; gap: 8px; max-height: 250px; overflow-y: auto; }
+.plot-message { padding: 10px 12px; border-radius: 8px; background: var(--bg3); color: var(--txt); min-width: 0; }
+.plot-message strong { color: var(--txt3); font-size: .72rem; }
+.plot-message p, .plot-card-goal { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .82rem; line-height: 1.65; }
+.plot-composer, .plot-field input, .plot-field textarea { width: 100%; min-width: 0; border: 1px solid var(--bdr2); border-radius: 6px; padding: 9px 10px; background: var(--bg3); color: var(--txt); font: inherit; font-size: .82rem; line-height: 1.6; }
+.plot-composer, .plot-field textarea { min-height: 72px; resize: vertical; }
+.plot-composer::placeholder, .plot-field input::placeholder { color: var(--txt3); opacity: 1; }
+.plot-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.plot-actions button:disabled, .plot-section-head button:disabled { opacity: .5; cursor: not-allowed; }
+.plot-list, .plot-form { display: grid; gap: 10px; min-width: 0; }
+.plot-list-card { padding: 12px; border: 1px solid var(--bdr); border-radius: 8px; background: var(--bg3); min-width: 0; }
+.plot-list-card .plot-actions { margin-top: 10px; }
+.plot-card-head strong, .plot-card-when { overflow-wrap: anywhere; }
+.plot-card-when { margin-top: 6px; color: var(--txt3); font-size: .76rem; }
+.plot-field { display: grid; gap: 5px; color: var(--txt2); font-size: .8rem; }
+.plot-form-error { font-size: .8rem; overflow-wrap: anywhere; }
+.plot-form-error:empty { display: none; }
+.plot-preview { margin-top: 0; }
 @media (max-width: 600px) {
     .memory-toolbar .btn { min-height: 36px; padding: 7px 10px; }
     .memory-profile-body .struct-row { flex-direction: column; }
     .memory-search { flex-basis: 100%; }
     .memory-event .struct-actions { justify-content: flex-start; }
     .memory-profile-field { padding: 9px; }
+    .plot-modal-box { width: 100%; max-width: 100%; }
+    .plot-section { padding: 11px; }
+    .plot-actions .btn, .plot-section-head .btn { min-height: 36px; }
 }

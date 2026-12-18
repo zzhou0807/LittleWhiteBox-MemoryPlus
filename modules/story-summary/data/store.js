@@ -24,6 +24,7 @@ import { projectSummaryEvent } from "./events.js";
 import { upgradeStoredEventMemoryRoles } from "./migrations/event-memory-role.js";
 import { mergeProfileUpdates, normalizeProfiles, reconcileProfileAliases } from "./character-profiles.js";
 import { mergeLoreUpdates, normalizeLore, reconcileLoreAliases } from "./world-lore.js";
+import { normalizePlotCards } from "./plot-cards.js";
 
 const MODULE_ID = 'summaryStore';
 const FACTS_LIMIT_PER_SUBJECT = 10;
@@ -279,6 +280,13 @@ function normalizeSummaryJson(json) {
         const lore = normalizeLore(next.lore);
         if (JSON.stringify(lore) !== JSON.stringify(next.lore)) {
             next.lore = lore;
+            changed = true;
+        }
+    }
+    if (next.plotCards != null) {
+        const plotCards = normalizePlotCards(next.plotCards);
+        if (JSON.stringify(plotCards) !== JSON.stringify(next.plotCards)) {
+            next.plotCards = plotCards;
             changed = true;
         }
     }
@@ -807,7 +815,7 @@ export async function rollbackSummaryIfNeeded({ changedFromFloor = null } = {}) 
     return { status: 'not_needed' };
 }
 
-function hasSummaryContent(json) {
+function hasSummaryContent(json, { includePlotCards = true } = {}) {
     if (!json) return false;
     const hasKnownContent = (
         (json.keywords || []).length > 0
@@ -818,10 +826,11 @@ function hasSummaryContent(json) {
         || (json.characterAliases || []).length > 0
         || (json.profiles || []).length > 0
         || (json.lore || []).length > 0
+        || (includePlotCards && (json.plotCards || []).length > 0)
     );
     if (hasKnownContent) return true;
 
-    const knownFields = new Set(['keywords', 'events', 'characters', 'arcs', 'facts', 'characterAliases', 'profiles', 'lore']);
+    const knownFields = new Set(['keywords', 'events', 'characters', 'arcs', 'facts', 'characterAliases', 'profiles', 'lore', 'plotCards']);
     if (Object.keys(json).some(field => !knownFields.has(field))) return true;
     return isPlainObject(json.characters)
         && Object.keys(json.characters).some(field => field !== 'main');
@@ -866,9 +875,11 @@ export async function executeRollback(chatId, store, targetEndMesId) {
         json.facts = (json.facts || []).filter(f => (f._addedAt ?? 0) <= targetEndMesId);
         const preservedProfiles = json.profiles;
         const preservedLore = json.lore;
+        const preservedPlotCards = json.plotCards;
         if (targetEndMesId < 0) json = {};
         if (preservedProfiles?.length) json.profiles = reconcileProfileAliases(preservedProfiles, json.characterAliases);
         if (preservedLore?.length) json.lore = reconcileLoreAliases(preservedLore);
+        if (preservedPlotCards) json.plotCards = preservedPlotCards;
     }
 
     const retainedEventIds = new Set((json.events || []).map(event => event?.id).filter(Boolean));
@@ -876,11 +887,10 @@ export async function executeRollback(chatId, store, targetEndMesId) {
         .map(event => event?.id)
         .filter(id => id && !retainedEventIds.has(id));
 
-    const nextJson = hasSummaryContent(json) ? json : null;
     // 先清派生向量，再提交事件撤销。否则清理失败后复用事件 ID，会把旧向量
     // 当成新事件的向量。反过来即使 metadata 保存失败，也只会留下可补齐的缺向量。
     try {
-        if (targetEndMesId < 0 && !nextJson) {
+        if (targetEndMesId < 0 && !hasSummaryContent(json, { includePlotCards: false })) {
             await clearEventVectors(chatId);
         } else if (deletedEventIds.length > 0) {
             await deleteEventVectorsByIds(chatId, deletedEventIds);
@@ -890,7 +900,10 @@ export async function executeRollback(chatId, store, targetEndMesId) {
         return { status: 'failed', reason: 'event_vector_cleanup_failed', targetEndMesId };
     }
 
-    store.json = nextJson;
+    if (store.json?.plotCards) {
+        json.plotCards = store.json.plotCards;
+    }
+    store.json = hasSummaryContent(json) ? json : null;
     store.lastSummarizedMesId = targetEndMesId;
     store.summaryHistory = (store.summaryHistory || []).filter(h => h.endMesId <= targetEndMesId);
     store.aliasMigrations = migrations.filter(m => (m._addedAt ?? 0) <= targetEndMesId);
@@ -898,7 +911,7 @@ export async function executeRollback(chatId, store, targetEndMesId) {
     delete store.summaryInvalid;
     if (targetEndMesId < 0) {
         store.hideSummarizedHistory = false;
-        if (store.json) store.pendingImportBoundary = true;
+        if (hasSummaryContent(store.json, { includePlotCards: false })) store.pendingImportBoundary = true;
         else delete store.pendingImportBoundary;
     } else {
         delete store.pendingImportBoundary;
@@ -907,8 +920,13 @@ export async function executeRollback(chatId, store, targetEndMesId) {
     try {
         await saveSummaryStoreImmediately(chatId);
     } catch (error) {
+        const plotCards = store.json?.plotCards;
         for (const key of Object.keys(store)) delete store[key];
         Object.assign(store, previousStore);
+        if (plotCards) {
+            store.json ||= {};
+            store.json.plotCards = plotCards;
+        }
         xbLog.error(MODULE_ID, '总结回滚失败: metadata_persistence_failed', error);
         return { status: 'failed', reason: 'metadata_persistence_failed', targetEndMesId };
     }
@@ -952,7 +970,9 @@ export async function clearSummaryData(chatId) {
     // 与回滚相同：成功删除派生向量后，才允许释放全部事件 ID。
     if (chatId) await clearEventVectors(chatId);
     if (store) {
-        delete store.json;
+        const plotCards = store.json?.plotCards;
+        if (plotCards?.length) store.json = { plotCards };
+        else delete store.json;
         store.lastSummarizedMesId = -1;
         store.summaryHistory = [];
         delete store.aliasMigrations;
@@ -966,8 +986,13 @@ export async function clearSummaryData(chatId) {
         await saveSummaryStoreImmediately(chatId);
     } catch (error) {
         if (store && previousStore) {
+            const plotCards = store.json?.plotCards;
             for (const key of Object.keys(store)) delete store[key];
             Object.assign(store, previousStore);
+            if (plotCards) {
+                store.json ||= {};
+                store.json.plotCards = plotCards;
+            }
         }
         throw error;
     }

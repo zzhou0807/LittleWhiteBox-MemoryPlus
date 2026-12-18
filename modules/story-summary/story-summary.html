@@ -68,7 +68,7 @@
         <header>
             <div>
                 <h1 style="user-select: none;">剧情<span>总结</span></h1>
-                <div class="subtitle">Story Summary · Memory+ 5 · 人物底稿 / 世界观设定 / 自由排序</div>
+                <div class="subtitle">Story Summary · Memory+ 6 · 人物底稿 / 世界观设定 / 剧情时间卡</div>
             </div>
             <div class="stats">
                 <div class="stat">
@@ -143,6 +143,15 @@
                     </div>
                     <div class="tl-list scroll" id="timeline-list"></div>
                 </section>
+
+                <section class="card plot-entry">
+                    <div class="sec-head">
+                        <div class="sec-title">剧情时间卡</div>
+                        <button class="sec-btn" id="btn-plot-open" type="button">打开时间卡</button>
+                    </div>
+                    <p class="memory-muted">讨论未来情节，审核后再保存。远期只铺垫，不强推剧情；完成需手动标记。</p>
+                    <p class="plot-entry-count memory-muted" id="plot-entry-count">等待聊天数据</p>
+                </section>
             </div>
 
             <div class="right">
@@ -210,6 +219,17 @@
                 </section>
             </div>
         </main>
+    </div>
+
+    <div class="modal" id="plot-modal" role="dialog" aria-modal="true" aria-labelledby="plot-title">
+        <div class="modal-bg" id="plot-backdrop"></div>
+        <div class="modal-box plot-modal-box">
+            <div class="modal-head">
+                <h2 id="plot-title">剧情时间卡</h2>
+                <button class="modal-close plot-close" id="plot-close" type="button" aria-label="关闭剧情时间卡">×</button>
+            </div>
+            <div class="modal-body" id="plot-app"></div>
+        </div>
     </div>
 
     <!-- Editor Modal -->

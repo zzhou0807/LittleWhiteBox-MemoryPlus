@@ -7,6 +7,8 @@ const status = document.getElementById('status');
 let config = { trigger: { enabled: false, injectionMode: 'auto', injectionDepth: 4, profileCharBudget: 8000, role: 'system' }, vector: { enabled: false } };
 const summary = {
     chatId: 'local-fiction-fixture',
+    plotFloor: 37,
+    plotCards: [{ id: 'fixture-plot-1', title: '秋天的重逢', targetTime: '入秋之后', goal: '林舟与青岚在药谷再次相遇。', conditions: ['林舟完成药草调查'], foreshadow: ['提前提及秋季集市'], avoid: ['不要强行跳过旅途'], targetFloor: 50, leadFloors: 10, status: 'active' }],
     lastSummarizedMesId: 29,
     keywords: [{ text: '旅途', weight: '核心' }, { text: '植物志', weight: '重要' }],
     events: [
@@ -37,6 +39,8 @@ const summary = {
         { name: '清醒草', category: 'potion', fields: { details: { value: '嚼碎后在半个时辰内不受迷雾影响。', evidence: '虚构测试设定' } } },
     ], 29),
 };
+const plotChats = new Map([[summary.chatId, summary.plotCards], ['local-fiction-second', []]]);
+const plotRequests = new Map();
 
 function send(type, payload = {}) {
     frame.contentWindow.postMessage({ source: 'LittleWhiteBox', type, ...payload }, location.origin);
@@ -59,12 +63,35 @@ window.addEventListener('message', event => {
         send('PANEL_CONFIG_SAVE_RESULT', { requestId: data.requestId, success: true, config });
         status.textContent = '测试配置已保存到本页内存；没有修改任何酒馆设置。';
     } else if (data.type === 'UPDATE_SECTION') {
+        if (data.chatId && data.chatId !== summary.chatId) return;
         if (data.section === 'profiles') summary.profiles = stampEditedProfiles(summary.profiles, data.data, 37);
         else if (data.section === 'lore') summary.lore = stampEditedLore(summary.lore, data.data, 37);
         else if (data.section === 'events') summary.events = stampEditedSummaryEvents(summary.events, data.data, 37);
         else summary[data.section] = data.data;
+        if (data.section === 'plotCards') plotChats.set(summary.chatId, structuredClone(summary.plotCards));
         send('SUMMARY_FULL_DATA', { payload: summary });
         status.textContent = `已保存到测试内存：${data.section}；可重开面板核对。`;
+    } else if (data.type === 'PLOT_DISCUSS') {
+        if (data.chatId !== summary.chatId || !Array.isArray(data.messages)) return;
+        const scenario = document.getElementById('plot-scenario').value;
+        const key = `${data.chatId}:${data.requestId}`;
+        const timer = setTimeout(() => {
+            plotRequests.delete(key);
+            const result = { chatId: data.chatId, requestId: data.requestId };
+            if (scenario === 'error') result.error = '这是预览沙盒模拟的失败，可重试。';
+            else if (data.mode === 'draft') {
+                result.reply = '我整理了一张草稿。请核对故事时点、前置条件和避免事项。';
+                result.card = { title: '药谷的秋日约定', targetTime: '入秋后的集市', goal: '林舟与青岚在完成调查后重逢，并重新确认同行的约定。', conditions: ['药谷调查告一段落', '两人都愿意赴约'], foreshadow: ['旅途中提到秋日集市'], avoid: ['不要跳过中间旅程', '不要替角色决定感情'], targetFloor: null, leadFloors: 10, status: 'active' };
+            } else result.reply = '可以先让旅途中出现与秋日集市有关的线索。你希望重逢前发生什么，或有哪些情节需要避免？';
+            send('PLOT_RESULT', result);
+        }, scenario === 'slow' ? 5000 : 350);
+        plotRequests.set(key, timer);
+        status.textContent = '讨论和制卡均为本地虚构响应，没有连接模型。';
+    } else if (data.type === 'PLOT_CANCEL') {
+        const key = `${data.chatId}:${data.requestId}`;
+        clearTimeout(plotRequests.get(key));
+        plotRequests.delete(key);
+        status.textContent = '已取消本地模拟请求。';
     } else if (data.type === 'REQUEST_GENERATE') {
         send('GENERATION_STATE', { isGenerating: false });
         status.textContent = '已拦截模型请求。此沙盒不会连接任何 API。';
@@ -73,6 +100,14 @@ window.addEventListener('message', event => {
 
 document.getElementById('reopen').onclick = () => { frame.src = '../../modules/story-summary/story-summary.html'; };
 document.getElementById('viewport').onclick = () => document.body.classList.toggle('narrow');
+document.getElementById('switch-chat').onclick = () => {
+    plotChats.set(summary.chatId, structuredClone(summary.plotCards));
+    summary.chatId = summary.chatId === 'local-fiction-fixture' ? 'local-fiction-second' : 'local-fiction-fixture';
+    summary.plotCards = structuredClone(plotChats.get(summary.chatId));
+    summary.plotFloor = summary.chatId === 'local-fiction-fixture' ? 37 : 4;
+    publish();
+    status.textContent = '已切换测试聊天；每个聊天的时间卡独立保存在本页内存。';
+};
 document.getElementById('simulate').onclick = () => {
     summary.profiles = mergeProfileUpdates(summary.profiles, [{
         name: '林舟', fields: {

@@ -57,6 +57,8 @@ import { getRerankBatchDiagnostics, rerankChunks } from '../llm/reranker.js';
 import { createMetrics, calcSimilarityStats } from './metrics.js';
 import { tokenizeForIndex } from '../utils/tokenizer.js';
 import { rerankRecalledEvents } from './event-rerank.js';
+import { applyHybridEventRecall, rankHybridEvents, reserveStrongestHybridEvent } from './hybrid-event-recall.js';
+import { extractEntitiesFromText } from './entity-matcher.js';
 import { rankSelectedDirectEvidence } from './direct-evidence-retrieval.js';
 import { buildSemanticRecallInputs } from './semantic-query.js';
 import {
@@ -70,6 +72,7 @@ import {
 import {
     eventOwnership,
     classifyEventRecall,
+    resolveFocusCharacters,
 } from './event-recall-classification.js';
 
 const MODULE_ID = 'recall';
@@ -1701,6 +1704,34 @@ export async function recallMemory(allEvents, vectorConfig, options = {}) {
         }
     }
 
+    const focusMessage = lastMessages.at(-1);
+    const focusFloor = Array.isArray(chat) ? chat.lastIndexOf(focusMessage) : -1;
+    const hybridFocusCharacters = resolveFocusCharacters(
+        extractEntitiesFromText(bundle.focusQuery, bundle._lexicon, bundle._displayMap, [name1]),
+        bundle.trustedCharacters,
+        [name1],
+    );
+    const hybrid = applyHybridEventRecall({
+        hits: eventHits,
+        events,
+        scoreMap: eventScoreMap,
+        query: focusMessage?.is_user ? bundle.focusQuery : '',
+        focusFloor,
+        chat,
+        focusCharacters: hybridFocusCharacters,
+        trustedCharacters: bundle.trustedCharacters,
+        displayMap: bundle._displayMap,
+        blockedNames: [name1],
+    });
+    eventHits = hybrid.hits;
+    for (const item of eventHits) {
+        if (item?._hybridSupplement) existingEventIds.add(item.event.id);
+    }
+    metrics.lexical.hybrid = hybrid.stats;
+    metrics.event.byRecallType.lexical += hybrid.stats.added;
+    metrics.event.selected += hybrid.stats.added;
+    xbLog.info(MODULE_ID, `Hybrid events: examined=${hybrid.stats.examined} strong=${hybrid.stats.strong} added=${hybrid.stats.added} adjusted=${hybrid.stats.adjusted} weak=${hybrid.stats.weak} historyFiltered=${hybrid.stats.historicalFiltered} identityFiltered=${hybrid.stats.identityFiltered} timeFiltered=${hybrid.stats.timeFiltered} capped=${hybrid.stats.capped} missingVector=${hybrid.stats.missingVector}`);
+
     xbLog.info(MODULE_ID,
         `Lexical: chunks=${lexicalResult.chunkIds.length} events=${lexicalResult.eventIds.length} mergedEvents=+${lexicalEventCount} filteredByDense=${lexicalEventFilteredByDense} floorFiltered=${metrics.lexical.floorFilteredByDense || 0} idfEnabled=${lexicalResult.idfEnabled ? 'yes' : 'no'} idfDocs=${lexicalResult.idfDocCount || 0} termSearches=${lexicalResult.termSearches || 0} (indexReady=${indexReadyTime}ms search=${lexicalResult.searchTime || 0}ms total=${lexTime}ms)`
     );
@@ -1827,7 +1858,9 @@ export async function recallMemory(allEvents, vectorConfig, options = {}) {
     // 阶段 9: Causation Trace
     // ═══════════════════════════════════════════════════════════════════
 
-    const { results: causalMap, maxDepth: causalMaxDepth } = traceCausation(eventHits, eventIndex);
+    const { results: causalMap, maxDepth: causalMaxDepth } = traceCausation(
+        eventHits.filter(item => !item?._hybridSupplement), eventIndex,
+    );
 
     const recalledIdSet = new Set(eventHits.map(x => x?.event?.id).filter(Boolean));
     const causalChain = causalMap
@@ -1850,9 +1883,21 @@ export async function recallMemory(allEvents, vectorConfig, options = {}) {
     // order before the optional L2 rerank; once reranked, keep that result
     // intact because cosine similarity and cross-encoder scores are not on
     // the same scale.
-    eventHits = [...eventHits].sort((left, right) => (
-        Number(right?.similarity || 0) - Number(left?.similarity || 0)
-    ));
+    const temporalCarrier = buildTemporalTurnCarrier({
+        chat,
+        query: bundle.focusQuery,
+        userName: name1,
+    });
+    eventHits = rankHybridEvents(eventHits, { temporalFloors: temporalCarrier.exactFloors });
+
+    if (vectorConfig?.eventRerankEnabled !== true) {
+        const early = reserveStrongestHybridEvent(eventHits, { temporalFloors: temporalCarrier.exactFloors });
+        eventHits = early.hits;
+        metrics.lexical.hybrid.earlyReserved = early.reserved;
+        metrics.lexical.hybrid.earlyMoved = early.moved;
+        metrics.lexical.hybrid.earlyTimeBlocked = early.temporalBlocked;
+        xbLog.info(MODULE_ID, `Hybrid early position: reserved=${early.reserved} moved=${early.moved} timeBlocked=${early.temporalBlocked}`);
+    }
 
     if (vectorConfig?.eventRerankEnabled === true) {
         const eventRerank = await rerankRecalledEvents(eventHits, {
@@ -1865,6 +1910,8 @@ export async function recallMemory(allEvents, vectorConfig, options = {}) {
             sourceCandidates: eventRerank.sourceCount,
             candidates: eventRerank.candidateCount,
             tailCandidates: eventRerank.tailCount,
+            hybridReserved: eventRerank.hybridReservedCount,
+            hybridForced: eventRerank.hybridForcedCount,
             exactTime: {
                 marker: eventRerank.exactTimeMarker,
                 floors: eventRerank.exactTimeFloorCount,
@@ -1889,11 +1936,6 @@ export async function recallMemory(allEvents, vectorConfig, options = {}) {
     }
 
     let directEvidenceContext = null;
-    const temporalCarrier = buildTemporalTurnCarrier({
-        chat,
-        query: bundle.focusQuery,
-        userName: name1,
-    });
     if (!eventHits.some(item => item?._evidenceEligible === true)) {
         metrics.evidence.directEvidenceStatus = 'skipped-no-direct-events';
     } else {

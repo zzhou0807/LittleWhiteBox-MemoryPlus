@@ -47,6 +47,7 @@ export function createMetrics() {
             termSearches: 0,
             eventFilteredByDense: 0,
             floorFilteredByDense: 0,
+            hybrid: null,
         },
 
         // Fusion (W-RRF, floor-level) - 多路融合
@@ -94,6 +95,8 @@ export function createMetrics() {
                 sourceCandidates: 0,
                 candidates: 0,
                 tailCandidates: 0,
+                hybridReserved: 0,
+                hybridForced: 0,
                 exactTime: {
                     marker: '',
                     floors: 0,
@@ -390,6 +393,12 @@ export function formatMetricsLog(metrics) {
     }
     if (m.lexical.eventFilteredByDense > 0) {
         lines.push(`├─ event_filtered_by_dense: ${m.lexical.eventFilteredByDense}`);
+    }
+    if (m.lexical.hybrid) {
+        const h = m.lexical.hybrid;
+        lines.push(`├─ hybrid_events: examined=${h.examined} strong=${h.strong} added=${h.added} adjusted=${h.adjusted} weak=${h.weak} history_filtered=${h.historicalFiltered} identity_filtered=${h.identityFiltered} time_filtered=${h.timeFiltered} capped=${h.capped} missing_vector=${h.missingVector}`);
+        lines.push(`├─ hybrid_early_position: reserved=${h.earlyReserved || 0} moved=${h.earlyMoved || 0} time_blocked=${h.earlyTimeBlocked || 0}`);
+        lines.push(`├─ hybrid_rerank: reserved=${m.event.rerank?.hybridReserved || 0} forced=${m.event.rerank?.hybridForced || 0}`);
     }
     if (m.lexical.floorFilteredByDense > 0) {
         lines.push(`├─ floor_filtered_by_dense: ${m.lexical.floorFilteredByDense}`);

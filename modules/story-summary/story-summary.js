@@ -74,6 +74,7 @@ import { stampEditedCharacters } from "./data/character-edits.js";
 import { normalizeEventMemoryRole, stampEditedSummaryEvents } from "./data/events.js";
 import { formatCharacterProfiles, normalizeProfiles, reconcileProfileAliases, stampEditedProfiles } from "./data/character-profiles.js";
 import { formatWorldLore, normalizeLore, reconcileLoreAliases, stampEditedLore } from "./data/world-lore.js";
+import { formatPlotCards, getPlotFloor, normalizePlotCards } from "./data/plot-cards.js";
 import { normalizeInjectionSettings, resolveSummaryInjection } from "./data/injection-settings.js";
 import { isRelationFact, parseRelationTarget } from "./data/fact-predicates.js";
 import { formatStorySummaryL2Events } from "./prompt-events.js";
@@ -93,7 +94,8 @@ import { selectBestStoryMemoryResult } from "./generate/story-memory-result.js";
 
 // summary generation
 import { runSummaryGeneration } from "./generate/generator.js";
-import { createSummaryGenerationCancelledError } from "./generate/llm.js";
+import { createSummaryGenerationCancelledError, generatePlotCompletion } from "./generate/llm.js";
+import { createPlotDiscussionController } from "./generate/plot-discussion.js";
 
 // vector service
 import { embed, getEngineFingerprint, testOnlineService } from "./vector/utils/embedder.js";
@@ -187,12 +189,19 @@ import { invalidateLexicalIndex, warmupIndex, removeDocumentsByFloor, addEventDo
 const MODULE_ID = "storySummary";
 const messageButtonOwnership = createMessageButtonOwnership();
 const iframePath = `${extensionFolderPath}/modules/story-summary/story-summary.html`;
-const VALID_SECTIONS = ["keywords", "events", "characters", "arcs", "facts", "profiles", "lore"];
+const VALID_SECTIONS = ["keywords", "events", "characters", "arcs", "facts", "profiles", "lore", "plotCards"];
 const MESSAGE_EVENT = "message";
 const SUMMARY_MODEL_FETCH_PROVIDERS = new Set(["openai"]);
 const SUMMARY_MODEL_FETCH_TIMEOUT_MS = 5000;
 let chatSummaryStateChanging = false;
 let activeSummaryExecution = null;
+const plotDiscussion = createPlotDiscussionController({
+    getContext,
+    getStore: () => chat_metadata?.extensions?.[EXT_ID]?.storySummary,
+    getConfig: getSummaryPanelConfig,
+    generate: generatePlotCompletion,
+    post: postToFrame,
+});
 
 function getStorySummaryEnablement() {
     const context = getContext();
@@ -715,6 +724,7 @@ function postToFrame(payload) {
     const iframe = document.getElementById("xiaobaix-story-summary-iframe");
     if (!iframe?.contentWindow) return;
     if (!frameReady) {
+        if (payload?.type === 'PLOT_RESULT') return;
         pendingFrameMessages.push(payload);
         return;
     }
@@ -2050,6 +2060,7 @@ function showOverlay() {
 }
 
 function hideOverlay() {
+    plotDiscussion.cancel();
     removeBackupManagerModal();
     document.getElementById("xiaobaix-story-summary-overlay")?.remove();
     overlayCreated = false;
@@ -2217,7 +2228,7 @@ function sendFrameFullData(store, totalFloors) {
             payload: buildFramePayload(store),
         });
     } else {
-        postToFrame({ type: "SUMMARY_CLEARED", payload: { totalFloors } });
+        postToFrame({ type: "SUMMARY_CLEARED", payload: { totalFloors, chatId: getContext().chatId || '', plotFloor: getPlotFloor(getContext().chat) } });
     }
 }
 
@@ -2226,6 +2237,7 @@ function buildFramePayload(store) {
     const facts = json.facts || [];
     return {
         chatId: getContext().chatId || '',
+        plotFloor: getPlotFloor(getContext().chat),
         keywords: json.keywords || [],
         events: json.events || [],
         characters: {
@@ -2235,6 +2247,7 @@ function buildFramePayload(store) {
         arcs: json.arcs || [],
         profiles: normalizeProfiles(json.profiles),
         lore: normalizeLore(json.lore),
+        plotCards: normalizePlotCards(json.plotCards),
         facts,
         lastSummarizedMesId: store?.lastSummarizedMesId ?? -1,
     };
@@ -2409,6 +2422,7 @@ function cloneSummaryJsonForPortability(json) {
             candidates: entry.candidates.map(candidate => ({ ...candidate, sourceFloor: null })),
             history: entry.history.map(item => ({ ...item, sourceFloor: null })),
         })),
+        plotCards: normalizePlotCards(src.plotCards),
         facts: Array.isArray(src.facts)
             ? src.facts.map(normalizeInternalFact).filter((item) => item.s && item.p && item.o)
             : [],
@@ -2426,12 +2440,18 @@ function extractSummaryImportJson(raw) {
         (raw.json && typeof raw.json === "object" ? raw.json : null) ||
         raw;
 
+    if (Object.hasOwn(candidate, 'plotCards') && (!Array.isArray(candidate.plotCards)
+        || candidate.plotCards.some(card => !card || typeof card !== 'object' || Array.isArray(card)))) {
+        throw new Error('剧情卡数据不是有效数组');
+    }
+
     const hasSummaryShape =
         Array.isArray(candidate.keywords) ||
         Array.isArray(candidate.events) ||
         Array.isArray(candidate.arcs) ||
         Array.isArray(candidate.profiles) ||
         Array.isArray(candidate.lore) ||
+        Array.isArray(candidate.plotCards) ||
         Array.isArray(candidate.facts) ||
         (candidate.characters && typeof candidate.characters === "object");
 
@@ -2440,6 +2460,7 @@ function extractSummaryImportJson(raw) {
     }
 
     const json = cloneSummaryJsonForPortability(candidate);
+    if (!Object.hasOwn(candidate, 'plotCards')) delete json.plotCards;
     json.facts = Array.isArray(candidate.facts)
         ? candidate.facts.map(normalizePortableFact).filter((item) => item.s && item.p && item.o)
         : [];
@@ -2465,6 +2486,7 @@ function buildSummaryExportPackage(store) {
             arcs: json.arcs.length,
             profiles: json.profiles.length,
             lore: json.lore.length,
+            plotCards: json.plotCards.length,
             facts: json.facts.length,
         },
     };
@@ -2637,6 +2659,33 @@ async function importSummaryMemoryPackage(rawText, targetChatId = '') {
         throw new Error("无法读取当前聊天的总结存储");
     }
     const previousStore = structuredClone(store);
+    const packageHasPlotCards = Object.hasOwn(importedJson, 'plotCards');
+
+    if (!packageHasPlotCards) {
+        importedJson.plotCards = normalizePlotCards(store.json?.plotCards);
+    } else if (!importedJson.keywords.length && !importedJson.events.length && !importedJson.characters.main.length
+        && !importedJson.characterAliases.length && !importedJson.arcs.length && !importedJson.profiles.length
+        && !importedJson.lore.length && !importedJson.facts.length) {
+        store.json ||= {};
+        store.json.plotCards = importedJson.plotCards;
+        const importedCardsAtCommit = importedJson.plotCards;
+        store.updatedAt = Date.now();
+        try {
+            await saveSummaryStoreImmediately(chatId);
+        } catch (error) {
+            const editedPlotCards = store.json?.plotCards !== importedCardsAtCommit ? store.json?.plotCards : null;
+            for (const key of Object.keys(store)) delete store[key];
+            Object.assign(store, previousStore);
+            if (editedPlotCards) {
+                store.json ||= {};
+                store.json.plotCards = editedPlotCards;
+            }
+            throw error;
+        }
+        assertImportActive();
+        sendFrameFullData(store, Array.isArray(chat) ? chat.length : 0);
+        return { counts: { keywords: 0, events: 0, characters: 0, arcs: 0, facts: 0 } };
+    }
 
     await updateMeta(chatId, { lastChunkFloor: -1, fingerprint: null });
     assertImportActive();
@@ -2651,7 +2700,9 @@ async function importSummaryMemoryPackage(rawText, targetChatId = '') {
 
     invalidateLexicalIndex();
 
+    if (!packageHasPlotCards) importedJson.plotCards = normalizePlotCards(store.json?.plotCards);
     store.json = importedJson;
+    const importedCardsAtCommit = importedJson.plotCards;
     delete store.aliasMigrations;
     delete store.summaryInvalid;
     const importBoundary = (Array.isArray(chat) ? chat.length : 0) - 1;
@@ -2670,8 +2721,13 @@ async function importSummaryMemoryPackage(rawText, targetChatId = '') {
         assertImportActive();
     } catch (error) {
         if (!importCommitted) {
+            const editedPlotCards = store.json?.plotCards !== importedCardsAtCommit ? store.json?.plotCards : null;
             for (const key of Object.keys(store)) delete store[key];
             Object.assign(store, previousStore);
+            if (editedPlotCards) {
+                store.json ||= {};
+                store.json.plotCards = editedPlotCards;
+            }
         }
         throw error;
     }
@@ -3136,6 +3192,14 @@ async function handleFrameMessage(event) {
     const data = event.data;
 
     switch (data.type) {
+        case "PLOT_DISCUSS":
+            void plotDiscussion.discuss(data);
+            break;
+
+        case "PLOT_CANCEL":
+            if (data.chatId && data.requestId && data.chatId === getContext()?.chatId) plotDiscussion.cancel(data.chatId, data.requestId);
+            break;
+
         case "FRAME_READY": {
             frameReady = true;
             flushPendingFrameMessages();
@@ -3573,6 +3637,7 @@ async function handleFrameMessage(event) {
 
         case "UPDATE_SECTION": {
             if (data.chatId && data.chatId !== getContext().chatId) break;
+            if (data.section === 'plotCards' && (!data.chatId || data.chatId !== getContext().chatId || !Array.isArray(data.data))) break;
             const store = getSummaryStore();
             if (!store) break;
             if (!VALID_SECTIONS.includes(data.section)) break;
@@ -3591,6 +3656,8 @@ async function handleFrameMessage(event) {
                 store.json.lore = reconcileLoreAliases(
                     stampEditedLore(store.json.lore, data.data, getCurrentFloorHint()),
                 );
+            } else if (data.section === "plotCards") {
+                store.json.plotCards = normalizePlotCards(data.data);
             } else if (VALID_SECTIONS.includes(data.section)) {
                 store.json[data.section] = data.section === "characters"
                     ? stampEditedCharacters(store.json.characters, data.data, getCurrentFloorHint())
@@ -4214,8 +4281,12 @@ async function prepareMemoryPrompt(type, signal) {
     const cfg = getSummaryPanelConfig();
     const profiles = formatCharacterProfiles(store?.json?.profiles, { maxChars: normalizeInjectionSettings(cfg.trigger).profileCharBudget });
     const lore = formatWorldLore(store?.json?.lore, { maxChars: normalizeInjectionSettings(cfg.trigger).loreCharBudget });
-    if (boundary < 0 && !profiles.text && !lore.text) {
-        return finish('no_boundary');
+    const plotCards = formatPlotCards(store?.json?.plotCards, { chat, excludeLastAi });
+    const plotNotice = plotCards.omitted > 0
+        ? { message: `有 ${plotCards.omitted} 张剧情时间卡超出独立注入预算，本轮未注入；请精简或暂停次要卡片。`, issueCode: 'plot_budget' }
+        : null;
+    if (boundary < 0 && !profiles.text && !lore.text && !plotCards.text) {
+        return finish('no_boundary', { plotNotice });
     }
 
     const { depth } = resolveSummaryInjection(cfg.trigger, chatLen, boundary);
@@ -4232,21 +4303,26 @@ async function prepareMemoryPrompt(type, signal) {
     if (boundary < 0) {
         text = '';
     } else if (vectorCfg?.enabled && !usePendingCanonicalSummary) {
-        const r = await buildVectorPromptText(excludeLastAi, {
-            signal,
-        });
+        let r;
+        try {
+            r = await buildVectorPromptText(excludeLastAi, { signal });
+        } catch (error) {
+            if (!plotCards.text || signal?.aborted) throw error;
+            xbLog.warn(MODULE_ID, '剧情记忆召回失败，保留独立剧情时间卡');
+            notice = { message: '剧情记忆召回失败，本轮仅保留独立设定和剧情时间卡。', issueCode: 'recall_failed' };
+        }
         if (signal?.aborted) {
             return finish('aborted_after_build');
         }
         text = r?.text || "";
         logText = String(r?.logText || "");
-        notice = r?.notice || null;
-        publishRecallLog = true;
+        notice = r?.notice || notice;
+        publishRecallLog = !!r;
     } else {
         text = buildNonVectorPromptText() || "";
     }
     timing.buildPrompt = Math.round(performance.now() - T_BuildPrompt);
-    text = [profiles.text, lore.text, text].filter(Boolean).join('\n\n');
+    text = [profiles.text, lore.text, text, plotCards.text].filter(Boolean).join('\n\n');
     if (profiles.omittedFields) {
         notice ||= { message: `人物基础档案有 ${profiles.omittedFields} 个字段超出注入字数预算，请在总结设置中提高预算或取消次要人物的常驻。`, issueCode: 'profile_budget' };
     }
@@ -4262,6 +4338,7 @@ async function prepareMemoryPrompt(type, signal) {
         text,
         logText,
         notice,
+        plotNotice,
         publishRecallLog,
         depth,
         role,
@@ -4292,19 +4369,14 @@ async function commitMemoryPrompt(prepared, signal) {
     if (!committedLog) return;
 
     const { chatId } = getContext();
-    if (
-        prepared.notice?.message
-        && claimWarningCooldown(
-            'recall',
-            chatId,
-            prepared.notice.issueCode || 'recall_notice',
-            RECALL_WARNING_COOLDOWN_MS,
-        )
-    ) {
-        try {
-            await executeSlashCommand(`/echo severity=warning ${prepared.notice.message}`);
-        } catch (error) {
-            xbLog.warn(MODULE_ID, '显示剧情记忆召回提示失败', error);
+    for (const notice of [prepared.notice, prepared.plotNotice]) {
+        if (!isCurrent()) return;
+        if (notice?.message && claimWarningCooldown('recall', chatId, notice.issueCode || 'recall_notice', RECALL_WARNING_COOLDOWN_MS)) {
+            try {
+                await executeSlashCommand(`/echo severity=warning ${notice.message}`);
+            } catch (error) {
+                xbLog.warn(MODULE_ID, '显示剧情记忆召回提示失败', error);
+            }
         }
     }
 
@@ -4566,6 +4638,7 @@ async function registerEvents() {
     initButtonsForAll();
 
     events.on(event_types.CHAT_CHANGED, () => {
+        plotDiscussion.cancel();
         cancelRecallAndClearPrompt('chat-changed');
         cancelActiveSummaryExecution();
         cancelEmbeddingWriteTasks('Chat changed');
@@ -4636,6 +4709,7 @@ async function unregisterEvents() {
 }
 
 async function runStorySummaryTeardown() {
+    plotDiscussion.cancel();
     cancelActiveSummaryExecution();
     cancelRecallAndClearPrompt('unregistered');
     invalidateLexicalIndex();

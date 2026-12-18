@@ -6,7 +6,9 @@ import { DEFAULT_SUMMARY_DELAY_FLOORS, normalizeSummaryDelayFloors } from './dat
 import { formatCharacterProfiles, normalizeProfiles } from './data/character-profiles.js';
 import { formatWorldLore, normalizeLore } from './data/world-lore.js';
 import { normalizeInjectionSettings } from './data/injection-settings.js';
+import { formatPlotCards, normalizePlotCards } from './data/plot-cards.js';
 import { mountEventEditor, mountLoreEditor, mountProfileEditor, renderLorePanel, renderProfilesPanel } from './ui/memory-editors.js';
+import { mountPlotCards } from './ui/plot-cards.js';
 
 (function () {
     'use strict';
@@ -353,6 +355,7 @@ import { mountEventEditor, mountLoreEditor, mountProfileEditor, renderLorePanel,
     let summaryModelFetchTimeoutId = null;
     let timelineHasRenderedEvents = false;
     let currentTimelineChatId = '';
+    let plotCardsUi = null;
     let settingsSaveTimeoutId = null;
     let currentChatSummaryEnabled = true;
     let currentChatSummaryPending = true;
@@ -2371,6 +2374,7 @@ import { mountEventEditor, mountLoreEditor, mountProfileEditor, renderLorePanel,
                     if (p.arcs) renderArcs(p.arcs);
                     renderBaseProfiles(p.profiles || []);
                     renderWorldLore(p.lore || []);
+                    plotCardsUi?.setTimeline(nextChatId, p.plotCards, p.plotFloor);
                     if (p.facts) renderFacts(p.facts);
                     $('stat-events').textContent = p.events?.length || 0;
                     if (p.lastSummarizedMesId != null) $('stat-summarized').textContent = p.lastSummarizedMesId + 1;
@@ -2382,15 +2386,23 @@ import { mountEventEditor, mountLoreEditor, mountProfileEditor, renderLorePanel,
                 console.error('Summary error:', d.message);
                 break;
 
+            case 'PLOT_RESULT':
+                plotCardsUi?.handleResult(d);
+                break;
+
             case 'SUMMARY_CLEARED': {
-                const t = d.payload?.totalFloors || 0;
+                const cleared = d.payload || {};
+                const t = cleared.totalFloors || 0;
+                const clearedChatId = typeof cleared.chatId === 'string' ? cleared.chatId : '';
                 $('stat-events').textContent = 0;
                 $('stat-summarized').textContent = 0;
                 $('stat-pending').textContent = t;
                 $('summarized-count').textContent = 0;
                 if (currentEditSection) closeEditor();
                 summaryData = { keywords: [], events: [], characters: { main: [], relationships: [] }, arcs: [], facts: [], profiles: [], lore: [] };
-                currentTimelineChatId = '';
+                currentTimelineChatId = clearedChatId;
+                timelineHasRenderedEvents = false;
+                plotCardsUi?.setTimeline(clearedChatId, cleared.plotCards || [], cleared.plotFloor);
                 renderKeywords([]);
                 renderTimeline([]);
                 renderRelations(null);
@@ -2589,6 +2601,23 @@ import { mountEventEditor, mountLoreEditor, mountProfileEditor, renderLorePanel,
     }
 
     function bindEvents() {
+        plotCardsUi = mountPlotCards($('plot-app'), {
+            normalizePlotCards,
+            formatPlotCards,
+            postMessage: postMsg,
+            onCount: text => { $('plot-entry-count').textContent = text; },
+            confirmDiscard: message => window.confirm(message),
+        });
+        const closePlot = () => {
+            $('plot-modal').classList.remove('active');
+            postMsg('EDITOR_CLOSED');
+        };
+        $('btn-plot-open').onclick = () => {
+            $('plot-modal').classList.add('active');
+            postMsg('EDITOR_OPENED');
+        };
+        $('plot-close').onclick = closePlot;
+        $('plot-backdrop').onclick = closePlot;
         // Section edit buttons
         $$('.sec-btn[data-section]').forEach(b => b.onclick = () => openEditor(b.dataset.section));
 

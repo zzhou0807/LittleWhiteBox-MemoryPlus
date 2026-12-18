@@ -1,9 +1,12 @@
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { env } from 'node:process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
+const requestedPort = Number(env.STORY_SUMMARY_PREVIEW_PORT || 18761);
+const port = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort <= 65535 ? requestedPort : 18761;
 const allowedRoots = ['modules/story-summary/', 'scripts/story-summary-preview/'];
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml' };
 const server = http.createServer(async (request, response) => {
@@ -23,4 +26,4 @@ const server = http.createServer(async (request, response) => {
         response.writeHead(404).end();
     }
 });
-server.listen(18761, '127.0.0.1', () => console.log('Local fixture: http://127.0.0.1:18761/'));
+server.listen(port, '127.0.0.1', () => console.log(`Local fixture: http://127.0.0.1:${port}/`));

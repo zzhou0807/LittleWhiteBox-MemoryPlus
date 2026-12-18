@@ -51,6 +51,8 @@ export async function rerankRecalledEvents(eventHits, options = {}) {
         exactTimeReservedCount: 0,
         exactTimeOverflowCount: 0,
         exactTimeForcedCount: 0,
+        hybridReservedCount: 0,
+        hybridForcedCount: 0,
         diagnostics: { totalBatches: 0, failedBatches: 0, failures: [] },
     };
     if (!query) return { ...base, status: 'skipped-no-query' };
@@ -88,6 +90,8 @@ export async function rerankRecalledEvents(eventHits, options = {}) {
         exactTimeReservedCount: admission.exactTimeReservedCount,
         exactTimeOverflowCount: admission.exactTimeOverflowCount,
         exactTimeForcedCount: admission.exactTimeForcedCount,
+        hybridReservedCount: admission.hybridReservedCount,
+        hybridForcedCount: admission.hybridForcedCount,
         diagnostics,
     };
 
