@@ -2,13 +2,13 @@
 // iframe 内 UI 逻辑
 
 import { orderSummaryEvents, projectEditedSummaryEvents } from './data/events.js';
-import { DEFAULT_SUMMARY_DELAY_FLOORS, normalizeSummaryDelayFloors } from './data/summary-delay.js';
 import { formatCharacterProfiles, normalizeProfiles } from './data/character-profiles.js';
 import { formatWorldLore, normalizeLore } from './data/world-lore.js';
 import { normalizeInjectionSettings } from './data/injection-settings.js';
 import { formatPlotCards, normalizePlotCards } from './data/plot-cards.js';
 import { mountEventEditor, mountLoreEditor, mountProfileEditor, renderLorePanel, renderProfilesPanel } from './ui/memory-editors.js';
 import { mountPlotCards } from './ui/plot-cards.js';
+import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSummaryTriggerSettings } from './ui/trigger-settings.js';
 
 (function () {
     'use strict';
@@ -281,7 +281,6 @@ import { mountPlotCards } from './ui/plot-cards.js';
         { start: '<thinking>', end: '</thinking>' },
         { start: '```', end: '```' },
     ];
-    const VALID_TRIGGER_TIMINGS = new Set(['after_ai', 'before_user']);
 
     // ═══════════════════════════════════════════════════════════════════════════
     // State
@@ -290,7 +289,7 @@ import { mountPlotCards } from './ui/plot-cards.js';
     const config = {
         api: { provider: 'st', url: '', key: '', model: '', modelCache: [] },
         gen: { temperature: null, top_p: null, top_k: null, presence_penalty: null, frequency_penalty: null },
-        trigger: { enabled: false, interval: 20, delayFloors: DEFAULT_SUMMARY_DELAY_FLOORS, timing: 'before_user', role: 'system', useStream: true, maxPerRun: 100, wrapperHead: '', wrapperTail: '', forceInsertAtEnd: false },
+        trigger: { ...DEFAULT_SUMMARY_TRIGGER_SETTINGS, role: 'system', useStream: true, maxPerRun: 100, wrapperHead: '', wrapperTail: '', forceInsertAtEnd: false },
         ui: { hideSummarized: true, keepVisibleCount: 6, useVectorBoundary: true },
         prompts: {
             memoryTemplate: '',
@@ -359,6 +358,9 @@ import { mountPlotCards } from './ui/plot-cards.js';
     let settingsSaveTimeoutId = null;
     let currentChatSummaryEnabled = true;
     let currentChatSummaryPending = true;
+    let currentChatSummaryState = null;
+    let savedTriggerSettings = null;
+    let autoSummaryPendingFloors = null;
     let panelConfigLoadedFromServer = false;
     let settingsOpenedWithServerConfig = false;
     const pendingConfigSaveRequests = new Map();
@@ -451,17 +453,17 @@ import { mountPlotCards } from './ui/plot-cards.js';
     // Config Management
     // ═══════════════════════════════════════════════════════════════════════════
 
-    function normalizeTriggerTiming(value) {
-        return VALID_TRIGGER_TIMINGS.has(value) ? value : 'before_user';
-    }
-
-    function normalizeTriggerConfig() {
-        if (config.trigger.timing === 'manual') {
-            config.trigger.timing = 'before_user';
-            config.trigger.enabled = false;
-        } else {
-            config.trigger.timing = normalizeTriggerTiming(config.trigger.timing);
-        }
+    function renderAutoSummaryStatus() {
+        const status = $('auto-summary-status-text');
+        if (!status) return;
+        const text = formatAutoSummaryStatus({
+            savedSettings: savedTriggerSettings,
+            chatState: currentChatSummaryState,
+            changing: currentChatSummaryPending,
+            pendingFloors: autoSummaryPendingFloors,
+            generating: localGenerating,
+        });
+        if (status.textContent !== text) status.textContent = text;
     }
 
     function syncCurrentChatSummaryControls(
@@ -494,6 +496,7 @@ import { mountPlotCards } from './ui/plot-cards.js';
             if (control) control.disabled = !controlsEnabled;
         }
         syncVectorBoundaryControl(config.vector?.enabled, controlsEnabled && config.ui.hideSummarized);
+        renderAutoSummaryStatus();
     }
 
     function syncAutoSummaryControls() {
@@ -502,7 +505,7 @@ import { mountPlotCards } from './ui/plot-cards.js';
         const autoSummaryOptions = $('auto-summary-options');
         if (!en || !timing) return;
 
-        timing.value = normalizeTriggerTiming(timing.value || config.trigger.timing);
+        if (!timing.value) timing.value = config.trigger.timing;
         en.disabled = false;
         en.parentElement.style.opacity = '1';
         if (autoSummaryOptions) {
@@ -548,7 +551,7 @@ import { mountPlotCards } from './ui/plot-cards.js';
                 normalizeSummaryApiConfigUI(config.api);
                 config.api.modelCache = [];
                 Object.assign(config.gen, p.gen || {});
-                Object.assign(config.trigger, p.trigger || {});
+                Object.assign(config.trigger, p.trigger || {}, normalizeSummaryTriggerSettings(p.trigger));
                 Object.assign(config.ui, p.ui || {});
                 config.ui.useVectorBoundary = p.ui?.useVectorBoundary !== false;
                 config.prompts.memoryTemplate = String(p.prompts?.memoryTemplate || config.prompts.memoryTemplate || '').trim();
@@ -556,7 +559,6 @@ import { mountPlotCards } from './ui/plot-cards.js';
                     ? p.textFilterRules
                     : (Array.isArray(p.vector?.textFilterRules) ? p.vector.textFilterRules : [...DEFAULT_FILTER_RULES]);
                 if (p.vector) config.vector = normalizeVectorConfigUI(p.vector);
-                normalizeTriggerConfig();
             }
         } catch { }
     }
@@ -572,7 +574,8 @@ import { mountPlotCards } from './ui/plot-cards.js';
         }
         config.api.modelCache = [];
         Object.assign(config.gen, cfg.gen || {});
-        Object.assign(config.trigger, cfg.trigger || {});
+        savedTriggerSettings = normalizeSummaryTriggerSettings(cfg.trigger);
+        Object.assign(config.trigger, cfg.trigger || {}, savedTriggerSettings);
         Object.assign(config.ui, cfg.ui || {});
         config.ui.useVectorBoundary = cfg.ui?.useVectorBoundary !== false;
         config.prompts.memoryTemplate = String(cfg.prompts?.memoryTemplate || config.prompts.memoryTemplate || '').trim();
@@ -582,8 +585,8 @@ import { mountPlotCards } from './ui/plot-cards.js';
                 ? cfg.vector.textFilterRules
                 : (Array.isArray(config.textFilterRules) ? config.textFilterRules : [...DEFAULT_FILTER_RULES]));
         if (cfg.vector) config.vector = normalizeVectorConfigUI(cfg.vector);
-        normalizeTriggerConfig();
         syncVectorBoundaryControl(config.vector?.enabled, config.ui.hideSummarized);
+        renderAutoSummaryStatus();
         localStorage.setItem('summary_panel_config', JSON.stringify(config));
     }
 
@@ -648,7 +651,10 @@ import { mountPlotCards } from './ui/plot-cards.js';
                     errorPrefix: options.errorPrefix || '保存失败：',
                     timeoutId,
                 });
-                postMsg('SAVE_PANEL_CONFIG', { config, requestId });
+                const configToSave = options.triggerSettings
+                    ? { ...config, trigger: { ...config.trigger, ...options.triggerSettings } }
+                    : config;
+                postMsg('SAVE_PANEL_CONFIG', { config: configToSave, requestId });
             });
         } catch (e) {
             console.error('saveConfig error:', e);
@@ -1218,7 +1224,7 @@ import { mountPlotCards } from './ui/plot-cards.js';
         $('gen-frequency').value = config.gen.frequency_penalty ?? '';
         $('trigger-enabled').checked = config.trigger.enabled;
         $('trigger-interval').value = config.trigger.interval;
-        $('trigger-delay-floors').value = normalizeSummaryDelayFloors(config.trigger.delayFloors);
+        $('trigger-delay-floors').value = config.trigger.delayFloors;
         $('trigger-timing').value = config.trigger.timing;
         $('trigger-role').value = config.trigger.role || 'system';
         $('trigger-stream').checked = config.trigger.useStream !== false;
@@ -1296,12 +1302,13 @@ import { mountPlotCards } from './ui/plot-cards.js';
         config.gen.presence_penalty = pn('gen-presence');
         config.gen.frequency_penalty = pn('gen-frequency');
 
-        const timing = $('trigger-timing').value;
-        config.trigger.timing = normalizeTriggerTiming(timing);
+        const triggerSettings = normalizeSummaryTriggerSettings({
+            timing: $('trigger-timing').value,
+            enabled: $('trigger-enabled').checked,
+            interval: $('trigger-interval').value,
+            delayFloors: $('trigger-delay-floors').value,
+        });
         config.trigger.role = $('trigger-role').value || 'system';
-        config.trigger.enabled = $('trigger-enabled').checked;
-        config.trigger.interval = Math.max(1, Math.min(30, parseInt($('trigger-interval').value) || 20));
-        config.trigger.delayFloors = normalizeSummaryDelayFloors($('trigger-delay-floors').value);
         config.trigger.useStream = $('trigger-stream').checked;
         config.trigger.maxPerRun = parseInt($('trigger-max-per-run').value) || 100;
         config.trigger.wrapperHead = $('trigger-wrapper-head').value;
@@ -1317,6 +1324,7 @@ import { mountPlotCards } from './ui/plot-cards.js';
         config.prompts.memoryTemplate = $('memory-prompt-template').value;
         config.textFilterRules = collectFilterRules();
         config.vector = getVectorConfig();
+        return triggerSettings;
     }
 
     function fillBuiltInSummaryPromptFields() {
@@ -1337,7 +1345,7 @@ import { mountPlotCards } from './ui/plot-cards.js';
             setStatusText($('settings-save-status'), '服务器配置尚未加载完成，请关闭设置后重开再保存', 'error');
             return false;
         }
-        collectSettingsFormToConfig();
+        const triggerSettings = collectSettingsFormToConfig();
         const btn = $('settings-save');
         const statusEl = $('settings-save-status');
         resetSettingsSaveUi();
@@ -1347,6 +1355,7 @@ import { mountPlotCards } from './ui/plot-cards.js';
         }
         if (statusEl) setStatusText(statusEl, '保存中...', 'loading');
         const savePromise = saveConfig({
+            triggerSettings,
             statusId: 'settings-save-status',
             loadingMessage: '保存中...',
             successMessage: '配置已保存',
@@ -1794,6 +1803,8 @@ import { mountPlotCards } from './ui/plot-cards.js';
         const p = s.pendingFloors ?? 0;
         $('stat-pending').textContent = p;
         $('pending-warning').classList.toggle('hidden', p !== -1);
+        autoSummaryPendingFloors = s.pendingFloors;
+        renderAutoSummaryStatus();
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -2328,6 +2339,10 @@ import { mountPlotCards } from './ui/plot-cards.js';
 
         switch (d.type) {
             case 'CHAT_SUMMARY_STATE':
+                if (currentChatSummaryState && d.state?.chatId !== currentChatSummaryState.chatId) {
+                    autoSummaryPendingFloors = null;
+                }
+                currentChatSummaryState = d.state || null;
                 currentChatSummaryPending = d.state?.changing === true;
                 syncCurrentChatSummaryControls(
                     d.state?.chatEnabled !== false,
@@ -2339,13 +2354,18 @@ import { mountPlotCards } from './ui/plot-cards.js';
             case 'GENERATION_STATE':
                 localGenerating = !!d.isGenerating;
                 btn.textContent = localGenerating ? '停止' : '总结';
+                renderAutoSummaryStatus();
                 break;
 
             case 'SUMMARY_BASE_DATA':
+                if (d.chatId != null && currentChatSummaryState && d.chatId !== currentChatSummaryState.chatId) break;
                 if (d.stats) {
                     updateStats(d.stats);
                     $('summarized-count').textContent = d.stats.hiddenCount ?? 0;
                     cleanActionState.summarizedUpTo = d.stats.summarizedUpTo ?? 0;
+                } else {
+                    autoSummaryPendingFloors = null;
+                    renderAutoSummaryStatus();
                 }
                 if (d.hideSummarized !== undefined) {
                     $('hide-summarized').checked = d.hideSummarized;
@@ -2378,7 +2398,9 @@ import { mountPlotCards } from './ui/plot-cards.js';
                     if (p.facts) renderFacts(p.facts);
                     $('stat-events').textContent = p.events?.length || 0;
                     if (p.lastSummarizedMesId != null) $('stat-summarized').textContent = p.lastSummarizedMesId + 1;
-                    if (p.stats) updateStats(p.stats);
+                    if (p.stats && (!currentChatSummaryState || nextChatId === currentChatSummaryState.chatId)) {
+                        updateStats(p.stats);
+                    }
                 }
                 break;
 
@@ -2398,6 +2420,10 @@ import { mountPlotCards } from './ui/plot-cards.js';
                 $('stat-summarized').textContent = 0;
                 $('stat-pending').textContent = t;
                 $('summarized-count').textContent = 0;
+                if (!currentChatSummaryState || clearedChatId === currentChatSummaryState.chatId) {
+                    autoSummaryPendingFloors = cleared.totalFloors;
+                    renderAutoSummaryStatus();
+                }
                 if (currentEditSection) closeEditor();
                 summaryData = { keywords: [], events: [], characters: { main: [], relationships: [] }, arcs: [], facts: [], profiles: [], lore: [] };
                 currentTimelineChatId = clearedChatId;
@@ -2702,14 +2728,12 @@ import { mountPlotCards } from './ui/plot-cards.js';
 
         // 总结间隔范围校验
         $('trigger-interval').onchange = e => {
-            let val = parseInt(e.target.value) || 20;
-            val = Math.max(1, Math.min(30, val));
-            e.target.value = val;
+            e.target.value = normalizeSummaryTriggerSettings({ interval: e.target.value }).interval;
         };
 
         // 延迟总结楼层范围校验
         $('trigger-delay-floors').onchange = e => {
-            e.target.value = normalizeSummaryDelayFloors(e.target.value);
+            e.target.value = normalizeSummaryTriggerSettings({ delayFloors: e.target.value }).delayFloors;
         };
 
         // Current chat switch (saved immediately in chat metadata)

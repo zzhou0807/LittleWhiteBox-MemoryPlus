@@ -3,15 +3,14 @@ import { EXT_ID } from "../../../core/constants.js";
 import { xbLog } from "../../../core/debug-core.js";
 import { CommonSettingStorage } from "../../../core/server-storage.js";
 import { EVENT_MEMORY_ROLES } from "./events.js";
-import { DEFAULT_SUMMARY_DELAY_FLOORS, normalizeSummaryDelayFloors } from './summary-delay.js';
 import { normalizeInjectionSettings } from './injection-settings.js';
 import { PROFILE_UPDATE_PROMPT } from './character-profiles.js';
 import { LORE_UPDATE_PROMPT } from './world-lore.js';
+import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, getUnpersistedSummaryTriggerFields, normalizeSummaryTriggerSettings } from '../ui/trigger-settings.js';
 
 const MODULE_ID = "summaryConfig";
 const SUMMARY_CONFIG_KEY = "storySummaryPanelConfig";
 const SUMMARY_CONFIG_LOCAL_STORAGE_KEY = "summary_panel_config";
-const VALID_TRIGGER_TIMINGS = new Set(["after_ai", "before_user"]);
 let summaryPanelConfigCache = null;
 
 const DEFAULT_FILTER_RULES = [
@@ -458,10 +457,7 @@ function createDefaultSummaryPanelConfig() {
         api: { provider: "st", url: "", key: "", model: "", modelCache: [] },
         gen: { temperature: null, top_p: null, top_k: null, presence_penalty: null, frequency_penalty: null },
         trigger: {
-            enabled: false,
-            interval: 20,
-            delayFloors: DEFAULT_SUMMARY_DELAY_FLOORS,
-            timing: "before_user",
+            ...DEFAULT_SUMMARY_TRIGGER_SETTINGS,
             role: "system",
             useStream: true,
             maxPerRun: 100,
@@ -492,17 +488,23 @@ function cloneConfig(value) {
 }
 
 function assertSummaryConfigPersisted(expected, actual) {
-    if (!actual || typeof actual !== "object") {
+    if (!actual || typeof actual !== "object" || Array.isArray(actual)) {
         throw new Error("保存后读取配置失败");
     }
 
     const expectedApi = expected?.api || {};
-    const actualApi = actual?.api || {};
+    const actualApi = normalizeSummaryPanelConfig(actual).api;
     const fields = ["provider", "url", "key", "model"];
     for (const field of fields) {
         if (String(actualApi[field] ?? "") !== String(expectedApi[field] ?? "")) {
             throw new Error(`保存校验失败：API ${field} 未写入服务器`);
         }
+    }
+
+    const triggerFieldLabels = { enabled: "开关", timing: "检查时机", interval: "触发间隔", delayFloors: "延迟楼层" };
+    const unpersisted = getUnpersistedSummaryTriggerFields(expected.trigger, actual.trigger);
+    if (unpersisted.length) {
+        throw new Error(`保存校验失败：服务器未写入自动总结的${unpersisted.map(field => triggerFieldLabels[field]).join("、")}，请重试`);
     }
 }
 
@@ -531,7 +533,11 @@ function normalizeSummaryPanelConfig(rawConfig = null) {
     const result = {
         api: { ...defaults.api, ...(rawConfig.api || {}) },
         gen: { ...defaults.gen, ...(rawConfig.gen || {}) },
-        trigger: { ...defaults.trigger, ...(rawConfig.trigger || {}) },
+        trigger: {
+            ...defaults.trigger,
+            ...(rawConfig.trigger || {}),
+            ...normalizeSummaryTriggerSettings(rawConfig.trigger),
+        },
         ui: { ...defaults.ui, ...(rawConfig.ui || {}) },
         textFilterRules,
         prompts: {
@@ -545,14 +551,7 @@ function normalizeSummaryPanelConfig(rawConfig = null) {
         result.api.provider = "openai";
     }
 
-    if (result.trigger.timing === "manual") {
-        result.trigger.timing = defaults.trigger.timing;
-        result.trigger.enabled = false;
-    } else if (!VALID_TRIGGER_TIMINGS.has(result.trigger.timing)) {
-        result.trigger.timing = defaults.trigger.timing;
-    }
     if (result.trigger.useStream === undefined) result.trigger.useStream = true;
-    result.trigger.delayFloors = normalizeSummaryDelayFloors(result.trigger.delayFloors);
     Object.assign(result.trigger, normalizeInjectionSettings(result.trigger));
     result.ui.hideSummarized = !!result.ui.hideSummarized;
     result.ui.keepVisibleCount = clampKeepVisibleCount(result.ui.keepVisibleCount);
@@ -636,11 +635,14 @@ export async function saveSummaryPanelConfigVerified(config) {
     const normalized = normalizeSummaryPanelConfig(config);
     await CommonSettingStorage.setAndSave(SUMMARY_CONFIG_KEY, normalized, { silent: false });
     CommonSettingStorage.clearCache();
-    const savedConfig = await CommonSettingStorage.getStrict(SUMMARY_CONFIG_KEY, null);
-    const savedNormalized = normalizeSummaryPanelConfig(savedConfig);
-    assertSummaryConfigPersisted(normalized, savedNormalized);
-    setSummaryPanelConfigCache(savedNormalized);
-    return cloneConfig(savedNormalized);
+    let savedConfig;
+    try {
+        savedConfig = await CommonSettingStorage.getStrict(SUMMARY_CONFIG_KEY, null);
+    } catch {
+        throw new Error("保存后读取配置失败，请重试");
+    }
+    assertSummaryConfigPersisted(normalized, savedConfig);
+    return cloneConfig(setSummaryPanelConfigCache(savedConfig));
 }
 
 export async function readSummaryPanelConfigFromServer() {

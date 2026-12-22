@@ -348,7 +348,7 @@ export async function runSummaryGeneration(mesId, config, callbacks = {}, runtim
         }
         xbLog.error(MODULE_ID, '总结持久化失败', error);
         onError?.('总结未能保存，请重试');
-        return { success: false, error };
+        return { success: false, failedToSave: true, error };
     }
 
     xbLog.info(MODULE_ID, `总结完成，已更新至 ${slice.endMesId + 1} 楼`);

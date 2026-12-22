@@ -47,10 +47,30 @@ function send(type, payload = {}) {
 }
 
 function publish() {
+    const summarizedUpTo = summary.lastSummarizedMesId + 1;
+    const totalFloors = Math.max(summary.plotFloor + 1, summarizedUpTo);
     send('LOAD_PANEL_CONFIG', { config });
-    send('CHAT_SUMMARY_STATE', { state: { effectiveEnabled: true, consumable: true } });
+    send('CHAT_SUMMARY_STATE', { state: {
+        hasChat: true,
+        chatId: summary.chatId,
+        globalEnabled: true,
+        chatEnabled: true,
+        effectiveEnabled: true,
+        consumable: true,
+        changing: false,
+    } });
     send('SUMMARY_FULL_DATA', { payload: summary });
-    send('SUMMARY_BASE_DATA', { stats: { eventsCount: summary.events.length, summarizedUpTo: summary.lastSummarizedMesId + 1, pendingFloors: 8, hiddenCount: 0 }, hideSummarized: false, keepVisibleCount: 6, vectorEnabled: false });
+    send('SUMMARY_BASE_DATA', {
+        chatId: summary.chatId,
+        stats: { totalFloors, summarizedUpTo, eventsCount: summary.events.length, pendingFloors: totalFloors - summarizedUpTo, hiddenCount: 0 },
+        hideSummarized: false,
+        keepVisibleCount: 6,
+        useVectorBoundary: true,
+        vectorEnabled: false,
+        canRollback: false,
+        rollbackTargetSummarizedUpTo: 0,
+        rollbackWillResetBoundary: false,
+    });
 }
 
 window.addEventListener('message', event => {

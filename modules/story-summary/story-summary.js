@@ -28,6 +28,7 @@ import {
     commitIfSignalActive,
     mergeAbortSignals,
     runWithAbortDeadline,
+    waitForAbortableDelay,
 } from "../../shared/common/abort-utils.js";
 import {
     GENERATE_INTERCEPTOR_ORDER,
@@ -93,7 +94,8 @@ import {
 import { selectBestStoryMemoryResult } from "./generate/story-memory-result.js";
 
 // summary generation
-import { runSummaryGeneration } from "./generate/generator.js";
+import { buildIncrementalSlice, runSummaryGeneration } from "./generate/generator.js";
+import { createAutoSummary } from "./generate/auto-summary.js";
 import { createSummaryGenerationCancelledError, generatePlotCompletion } from "./generate/llm.js";
 import { createPlotDiscussionController } from "./generate/plot-discussion.js";
 
@@ -270,6 +272,7 @@ export async function setStorySummaryEnabledForCurrentChat(enabled) {
     chatSummaryStateChanging = true;
     setChatStorySummaryEnabled(targetMetadata, EXT_ID, nextEnabled);
     if (!nextEnabled) {
+        autoSummary.reset();
         cancelActiveSummaryExecution();
         // 元数据已经在内存中生效；必须在首次 await 前封死旧召回的提交窗口。
         cancelRecallAndClearPrompt('chat-disabled');
@@ -434,16 +437,28 @@ let vectorIntegrityTimer = null;
 // 完整性检查连续失败时的退避间隔（纯内存态，切聊天/停用/卸载即清零）。
 let vectorIntegrityRetryDelayMs = 0;
 const pendingVectorMaintenanceByChat = new Map();
-const autoSummaryTimers = new Map();
 const LEXICAL_WARMUP_DEBOUNCE_MS = 3000;
 const CHAT_CHANGE_LEXICAL_WARMUP_MS = 3000;
-const AUTO_SUMMARY_DELAY_MS = 3000;
 const AUTO_L0_BACKFILL_DELAY_MS = 5000;
 const BACKGROUND_VISIBLE_GRACE_MS = 6000;
 const VECTOR_RETRY_MAX_MS = 300000;
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let lastForegroundAt = Date.now();
+let autoSummaryConfigLoads = 0;
+const autoSummary = createAutoSummary({
+    getContext,
+    isLive: (chatId) => !!events && !isChatStale(chatId) && isStorySummaryEnabledForCurrentChat(),
+    getTiming: () => {
+        const trigger = getSummaryPanelConfig().trigger;
+        return trigger?.enabled ? trigger.timing : null;
+    },
+    isLoading: () => autoSummaryConfigLoads > 0,
+    isBusy: isSummaryGenerating,
+    hostBusy: isHostGenerating,
+    quietWait: () => document.hidden ? Infinity : getBackgroundQuietWaitMs(),
+    run: maybeAutoRunSummary,
+    log: (reason) => xbLog.warn(MODULE_ID, `auto-summary: ${reason}`),
+});
 
 function getBackgroundQuietWaitMs() {
     if (document.hidden) return BACKGROUND_VISIBLE_GRACE_MS;
@@ -454,6 +469,7 @@ function getBackgroundQuietWaitMs() {
 function handleVisibilityChangeForBackground() {
     if (!document.hidden) {
         lastForegroundAt = Date.now();
+        autoSummary.resume();
     }
 }
 
@@ -709,7 +725,7 @@ function assertSummaryExecutionActive(execution) {
 }
 
 function notifySummaryState() {
-    postToFrame({ type: "GENERATION_STATE", isGenerating: guard.isRunning('summary') });
+    runSummaryEventEffect('notify-state', () => postToFrame({ type: "GENERATION_STATE", isGenerating: guard.isRunning('summary') }));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2149,6 +2165,7 @@ async function sendSavedConfigToFrame() {
             : null;
         const savedConfig = transition?.result
             || (vectorChanged ? getSummaryPanelConfig() : applySummaryPanelConfigSnapshot(loadedConfig));
+        autoSummary.resume();
         postToFrame({
             type: "LOAD_PANEL_CONFIG",
             config: savedConfig,
@@ -2195,8 +2212,11 @@ function setHideUiSettings(patch = {}) {
 }
 
 async function sendFrameBaseData(store, totalFloors) {
+    const { chatId, chatMetadata } = getContext();
     const ui = getHideUiSettings();
     const boundary = await getHideBoundaryFloor(store);
+    const current = getContext();
+    if (current.chatId !== chatId || current.chatMetadata !== chatMetadata) return;
     const range = calcHideRange(boundary, ui.keepVisibleCount);
     const hiddenCount = (ui.hideSummarized && range) ? (range.end + 1) : 0;
 
@@ -2204,6 +2224,7 @@ async function sendFrameBaseData(store, totalFloors) {
     const rollbackTargetEndMesId = getRollbackOnceTargetEndMesId(store);
     postToFrame({
         type: "SUMMARY_BASE_DATA",
+        chatId: chatId || '',
         stats: {
             totalFloors,
             summarizedUpTo: lastSummarized + 1,
@@ -2993,24 +3014,6 @@ function scheduleLexicalWarmup(delayMs = LEXICAL_WARMUP_DEBOUNCE_MS) {
     }, delayMs);
 }
 
-function scheduleAutoSummary(reason, delayMs = AUTO_SUMMARY_DELAY_MS) {
-    const scheduledChatId = getContext().chatId || null;
-    const previous = autoSummaryTimers.get(reason);
-    if (previous) clearTimeout(previous);
-
-    const timer = setTimeout(() => {
-        autoSummaryTimers.delete(reason);
-        if (isChatStale(scheduledChatId)) return;
-        const quietWait = getBackgroundQuietWaitMs();
-        if (quietWait > 0) {
-            scheduleAutoSummary(reason, quietWait);
-            return;
-        }
-        maybeAutoRunSummary(reason);
-    }, delayMs);
-    autoSummaryTimers.set(reason, timer);
-}
-
 function scheduleAutoL0Backfill(delayMs = AUTO_L0_BACKFILL_DELAY_MS, chatIdOverride = null) {
     clearTimeout(autoL0BackfillTimer);
     const scheduledChatId = chatIdOverride || getContext().chatId || null;
@@ -3063,8 +3066,6 @@ function clearDeferredBackgroundTasks() {
     vectorIntegrityTimer = null;
     vectorIntegrityRetryDelayMs = 0;
     clearVectorMaintenance();
-    for (const timer of autoSummaryTimers.values()) clearTimeout(timer);
-    autoSummaryTimers.clear();
 }
 
 async function clearHideState() {
@@ -3077,31 +3078,45 @@ async function clearHideState() {
 // 自动总结
 // ═══════════════════════════════════════════════════════════════════════════
 
-async function maybeAutoRunSummary(reason) {
+async function maybeAutoRunSummary(stableFloor) {
     const { chatId, chat } = getContext();
     if (!chatId || !Array.isArray(chat)) return;
     if (!isStorySummaryEnabledForCurrentChat()) return;
-    if (!isStorySummaryConsumableForCurrentChat()) return;
+    if (!isStorySummaryConsumableForCurrentChat()) {
+        xbLog.info(MODULE_ID, 'auto-summary: summary-not-consumable');
+        return;
+    }
 
     const cfgAll = getSummaryPanelConfig();
     const trig = cfgAll.trigger || {};
 
     if (!trig.enabled) return;
-    if (trig.timing === "after_ai" && reason !== "after_ai") return;
-    if (trig.timing === "before_user" && reason !== "before_user") return;
-
     if (isSummaryGenerating()) return;
 
     const store = getSummaryStore();
     const lastSummarized = store?.lastSummarizedMesId ?? -1;
-    const target = getSummarySourceEnd(chat, chat.length - 1, trig.delayFloors);
+    const target = getSummarySourceEnd(chat, stableFloor - trig.delayFloors);
     const pending = target - lastSummarized;
-    if (pending < (trig.interval || 1)) return;
+    if (pending < (trig.interval || 1)) {
+        xbLog.info(MODULE_ID, 'auto-summary: below-interval');
+        return;
+    }
 
-    await autoRunSummaryWithRetry(target, { api: cfgAll.api, gen: cfgAll.gen, trigger: trig });
+    await autoRunSummary(target, { api: cfgAll.api, gen: cfgAll.gen, trigger: trig });
 }
 
-async function autoRunSummaryWithRetry(targetMesId, configForRun) {
+function isTemporaryAutoSummaryFailure(result) {
+    if (!result || result.success || result.cancelled || result.committed || result.stale || result.failedToSave) return false;
+    const { error } = result;
+    if (error === 'empty' || error === 'parse') return true;
+    if (error?.name === 'AbortError') return false;
+    const status = Number(error?.status);
+    if (status > 0) return status === 408 || status === 429 || (status >= 500 && status <= 599);
+    return /^(生成超时|Failed to fetch|fetch failed|NetworkError(?: when attempting to fetch resource\.)?|Load failed)$/i.test(error?.message || '')
+        || ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN'].includes(error?.code ?? error?.cause?.code);
+}
+
+async function autoRunSummary(targetMesId, configForRun) {
     const release = guard.acquire('summary');
     if (!release) return;
     const execution = beginSummaryExecution();
@@ -3109,66 +3124,74 @@ async function autoRunSummaryWithRetry(targetMesId, configForRun) {
         release();
         return;
     }
-    notifySummaryState();
-
+    const { signal } = execution.controller;
+    let result;
     try {
-        let lastResult = null;
-        for (let attempt = 1; attempt <= 3; attempt++) {
-            const result = await runSummaryGeneration(targetMesId, configForRun, {
-                onStatus: (text) => postToFrame({ type: "SUMMARY_STATUS", statusText: text }),
-                onError: (msg) => postToFrame({ type: "SUMMARY_ERROR", message: msg }),
-                onComplete: async ({ newEventIds, aliasChanged, store }) => {
-                    assertSummaryExecutionActive(execution);
-                    postToFrame({ type: "SUMMARY_FULL_DATA", payload: buildFramePayload(store) });
+        notifySummaryState();
+        const initialStore = getSummaryStore();
+        const initialBoundary = initialStore?.lastSummarizedMesId;
+        const initialRevision = initialStore?.updatedAt;
+        const configKey = ({ api, gen, trigger }) => JSON.stringify({ api, gen, trigger });
+        const initialConfigKey = configKey(configForRun);
+        const readSource = () => buildIncrementalSlice(
+            targetMesId, initialBoundary, configForRun.trigger.maxPerRun || 100, configForRun.trigger.delayFloors,
+        );
+        const initialSource = readSource();
+        let attempts = 0;
+        const callbacks = {
+            onStatus: (text) => runSummaryEventEffect('auto-status', () => postToFrame({ type: "SUMMARY_STATUS", statusText: text })),
+            onError: (msg) => runSummaryEventEffect('auto-error', () => postToFrame({ type: "SUMMARY_ERROR", message: msg })),
+            onComplete: async ({ newEventIds, aliasChanged, store }) => {
+                assertSummaryExecutionActive(execution);
+                postToFrame({ type: "SUMMARY_FULL_DATA", payload: buildFramePayload(store) });
 
-                    // Incrementally add new events to the lexical index
-                    if (aliasChanged) {
-                        invalidateLexicalIndex();
-                        refreshEntityLexiconAndWarmup();
-                        scheduleLexicalWarmup();
-                    } else if (newEventIds?.length) {
-                        const allEvents = store?.json?.events || [];
-                        const idSet = new Set(newEventIds);
-                        addEventDocuments(allEvents.filter(e => idSet.has(e.id)));
-                    }
-
-                    if (isStorySummaryEnabledForCurrentChat() && getHideUiSettings().hideSummarized) {
-                        applyHideStateDebounced();
-                    }
-                    await updateFrameStatsAfterSummary(store, execution);
-
-                    await autoVectorizeMissingEvents(store, execution);
-                    await rebuildActiveVectorCacheAfterSummary(execution);
-                },
-            }, {
-                signal: execution.controller.signal,
-                targetChatId: execution.chatId,
-            });
-            lastResult = result;
-
-            if (result.cancelled) {
-                if (result.committed && isStorySummaryConsumableForCurrentChat()) {
-                    scheduleVectorIntegrityCheck();
+                if (aliasChanged) {
+                    invalidateLexicalIndex();
+                    refreshEntityLexiconAndWarmup();
+                    scheduleLexicalWarmup();
+                } else if (newEventIds?.length) {
+                    const allEvents = store?.json?.events || [];
+                    const idSet = new Set(newEventIds);
+                    addEventDocuments(allEvents.filter(e => idSet.has(e.id)));
                 }
-                return;
-            }
 
-            if (result.success) {
-                if (isStorySummaryConsumableForCurrentChat()) scheduleVectorIntegrityCheck();
-                return;
-            }
+                if (isStorySummaryEnabledForCurrentChat() && getHideUiSettings().hideSummarized) {
+                    applyHideStateDebounced();
+                }
+                await updateFrameStatsAfterSummary(store, execution);
 
-            if (attempt < 3) await sleep(1000);
+                await autoVectorizeMissingEvents(store, execution);
+                await rebuildActiveVectorCacheAfterSummary(execution);
+            },
+        };
+
+        while (++attempts <= 3) {
+            result = await runSummaryGeneration(targetMesId, configForRun, callbacks, { signal, targetChatId: execution.chatId });
+            if (attempts === 3 || !isTemporaryAutoSummaryFailure(result) || signal.aborted) break;
+
+            await waitForAbortableDelay(1000, signal);
+            if (!isSummaryExecutionActive(execution) || autoSummaryConfigLoads || getBackgroundQuietWaitMs() > 0
+                || !isStorySummaryConsumableForCurrentChat() || initialConfigKey !== configKey(getSummaryPanelConfig())) break;
+            const store = getSummaryStore();
+            const source = readSource();
+            if (store !== initialStore || store?.lastSummarizedMesId !== initialBoundary || store?.updatedAt !== initialRevision
+                || source.endMesId !== initialSource.endMesId || source.text !== initialSource.text) break;
+            xbLog.info(MODULE_ID, 'auto-summary: retry-temporary-failure');
         }
 
-        if (lastResult?.stale) {
+        if (result.committed && isStorySummaryConsumableForCurrentChat()) scheduleVectorIntegrityCheck();
+        if (result.cancelled || result.success || result.committed || !isSummaryExecutionActive(execution)) return;
+        if (result.stale) {
             await executeSlashCommand("/echo severity=warning 对话在总结期间持续变化，本次结果未保存；下次触发时会重新总结。");
         } else {
-            await executeSlashCommand("/echo severity=error 剧情总结失败（已自动重试 3 次）。请稍后再试。");
+            await executeSlashCommand("/echo severity=error 剧情总结失败。请稍后再试。");
         }
+    } catch (error) {
+        if (!signal.aborted) throw error;
     } finally {
         finishSummaryExecution(execution);
         release();
+        autoSummary.resume({ backoff: !result?.success || result.cancelled });
         notifySummaryState();
     }
 }
@@ -3259,6 +3282,7 @@ async function handleFrameMessage(event) {
 
         case "REQUEST_CANCEL":
             if (cancelActiveSummaryExecution()) {
+                autoSummary.clearPending();
                 postToFrame({ type: "SUMMARY_STATUS", statusText: "正在停止..." });
             }
             break;
@@ -3747,6 +3771,7 @@ async function handleFrameMessage(event) {
                     } else {
                         savedConfig = await saveSummaryPanelConfigVerified(data.config);
                     }
+                    autoSummary.resume();
                     const nextVectorConfig = savedConfig?.vector || {};
                     cancelRecallAndClearPrompt('summary-config-saved');
                     const vectorEnabledChanged = !!previousVectorConfig?.enabled !== !!nextVectorConfig?.enabled;
@@ -3810,8 +3835,9 @@ async function handleManualGenerate(mesId, config) {
     }
     notifySummaryState();
 
+    let result;
     try {
-        const result = await runSummaryGeneration(mesId, config, {
+        result = await runSummaryGeneration(mesId, config, {
             onStatus: (text) => postToFrame({ type: "SUMMARY_STATUS", statusText: text }),
             onError: (msg) => postToFrame({ type: "SUMMARY_ERROR", message: msg }),
             onComplete: async ({ newEventIds, aliasChanged, store }) => {
@@ -3845,6 +3871,7 @@ async function handleManualGenerate(mesId, config) {
     } finally {
         finishSummaryExecution(execution);
         release();
+        autoSummary.resume({ backoff: !result?.success || result.cancelled });
         notifySummaryState();
     }
 }
@@ -3862,8 +3889,8 @@ async function handleChatChanged(scheduledChatId = getContext()?.chatId || '') {
     if (isChatStale(scheduledChatId)) return;
     const { chat } = getContext();
     activeChatId = getContext().chatId || null;
-    notifyStorySummaryChatState();
-    initButtonsForAll();
+    runSummaryEventEffect('notify-chat-state', notifyStorySummaryChatState);
+    runSummaryEventEffect('init-buttons', initButtonsForAll);
 
     if (!isStorySummaryEnabledForCurrentChat()) {
         await deactivateCurrentChatStorySummary();
@@ -4077,10 +4104,9 @@ async function handleMessageReceived(scheduledChatId, targetMesId = null) {
     if (!message || message.is_user) return;
     const vectorConfig = getVectorConfig();
 
-    initButtonsForAll();
+    runSummaryEventEffect('init-received-buttons', initButtonsForAll);
 
     applyHideStateDebounced();
-    scheduleAutoSummary("after_ai");
 
     // Refresh entity lexicon after new message (new roles may appear)
     refreshEntityLexiconAndWarmup();
@@ -4093,9 +4119,7 @@ async function handleMessageReceived(scheduledChatId, targetMesId = null) {
 
 function handleMessageSent(scheduledChatId) {
     if (isChatStale(scheduledChatId)) return;
-    initButtonForLatestMessage();
-    if (!isStorySummaryConsumableForCurrentChat()) return;
-    scheduleAutoSummary("before_user");
+    runSummaryEventEffect('init-sent-button', initButtonForLatestMessage);
 }
 
 /**
@@ -4154,6 +4178,10 @@ function handleMessageRendered(data) {
     const mesId = data?.element ? $(data.element).attr("mesid") : data?.messageId;
     if (mesId != null) addSummaryBtnToMessage(mesId);
     else initButtonsForAll();
+}
+
+function scheduleMessageRendered(data) {
+    setTimeout(() => runSummaryEventEffect('init-rendered-button', () => handleMessageRendered(data)), 50);
 }
 
 function clearExtensionPrompt() {
@@ -4520,7 +4548,13 @@ function handleGenerationAfterCommands(type, params, isDryRun) {
 
 function scheduleWithChatGuard(fn, delay = 0, ...args) {
     const scheduledChatId = getContext().chatId;
-    setTimeout(() => fn(scheduledChatId, ...args), delay);
+    setTimeout(async () => {
+        try {
+            await fn(scheduledChatId, ...args);
+        } catch {
+            xbLog.warn(MODULE_ID, `story-summary: ${fn.name}-failed`);
+        }
+    }, delay);
 }
 
 /**
@@ -4548,6 +4582,14 @@ function isChatStale(scheduledChatId) {
     if (!scheduledChatId || scheduledChatId !== activeChatId) return true;
     const { chatId } = getContext();
     return chatId !== scheduledChatId;
+}
+
+function runSummaryEventEffect(stage, action) {
+    try {
+        action();
+    } catch {
+        xbLog.warn(MODULE_ID, `story-summary: ${stage}-failed`);
+    }
 }
 
 function notifyStorySummaryAfterAi(data, source) {
@@ -4590,7 +4632,7 @@ let storySummaryTeardown = null;
 
 async function registerEvents() {
     if (storySummaryTeardown) await storySummaryTeardown;
-    if (events) return;
+    if (events || !getSettings().storySummary?.enabled) return;
     resumeVectorWriteCoordinator();
     window.registerModuleCleanup?.(MODULE_ID, unregisterEvents);
     events = createModuleEvents(MODULE_ID);
@@ -4635,29 +4677,35 @@ async function registerEvents() {
         },
     });
 
-    initButtonsForAll();
-
     events.on(event_types.CHAT_CHANGED, () => {
+        autoSummary.reset();
+        activeChatId = getContext().chatId || null;
         plotDiscussion.cancel();
         cancelRecallAndClearPrompt('chat-changed');
         cancelActiveSummaryExecution();
         cancelEmbeddingWriteTasks('Chat changed');
         cancelHideApplyTimer();
-        activeChatId = getContext().chatId || null;
         scheduleWithChatGuard(handleChatChanged, 80);
     });
     events.on(event_types.MESSAGE_DELETED, () => runContentChangeSync(handleMessageDeleted));
-    events.on(event_types.MESSAGE_RECEIVED, (data) => notifyStorySummaryAfterAi(data, "message_received"));
-    events.on(event_types.MESSAGE_SENT, () => scheduleWithChatGuard(handleMessageSent, 150));
+    events.on(event_types.MESSAGE_RECEIVED, (data, type) => {
+        runSummaryEventEffect('auto-received', () => autoSummary.observeReply('received', data, type));
+        runSummaryEventEffect('gate-received', () => notifyStorySummaryAfterAi(data, "message_received"));
+    });
+    events.on(event_types.MESSAGE_SENT, (data) => {
+        runSummaryEventEffect('auto-sent', () => autoSummary.userSent(data));
+        scheduleWithChatGuard(handleMessageSent, 150);
+    });
     events.on(event_types.MESSAGE_SWIPED, (messageId) => runContentChangeSync(handleMessageSwiped, messageId));
     // 只绑 MESSAGE_EDITED。宿主真实编辑（script.js messageEditDone、/messageupdate 等）
     // 一定先发 MESSAGE_EDITED 再发 MESSAGE_UPDATED；而"打开编辑器又取消"只发 MESSAGE_UPDATED
     // （script.js closeMessageEditor）。绑 MESSAGE_UPDATED 会让取消编辑也裁掉后续 L0/L1。
     events.on(event_types.MESSAGE_EDITED, (messageId) => runContentChangeSync(handleMessageUpdated, messageId));
-    events.on(event_types.USER_MESSAGE_RENDERED, (data) => setTimeout(() => handleMessageRendered(data), 50));
-    events.on(event_types.CHARACTER_MESSAGE_RENDERED, (data) => {
-        notifyStorySummaryAfterAi(data, "character_message_rendered");
-        setTimeout(() => handleMessageRendered(data), 50);
+    events.on(event_types.USER_MESSAGE_RENDERED, scheduleMessageRendered);
+    events.on(event_types.CHARACTER_MESSAGE_RENDERED, (data, type) => {
+        runSummaryEventEffect('auto-rendered', () => autoSummary.observeReply('rendered', data, type));
+        runSummaryEventEffect('gate-rendered', () => notifyStorySummaryAfterAi(data, "character_message_rendered"));
+        scheduleMessageRendered(data);
     });
 
     // 用户输入捕获已删除：普通发送的焦点直接来自已入楼的用户消息
@@ -4668,7 +4716,10 @@ async function registerEvents() {
 
     // 普通发送在命令处理后开始等待真实 USER 对象入 chat；监听器同步返回，
     // 不阻塞宿主后续 push / save / render。
-    events.on(event_types.GENERATION_AFTER_COMMANDS, handleGenerationAfterCommands);
+    events.on(event_types.GENERATION_AFTER_COMMANDS, (type, params, isDryRun) => {
+        runSummaryEventEffect('auto-reply-start', () => autoSummary.startReply(type, params, isDryRun));
+        handleGenerationAfterCommands(type, params, isDryRun);
+    });
 
     // 注入链路：interceptor 时点不变，只等待提前召回的剩余时间并提交 Prompt。
     registerGenerateInterceptor(
@@ -4677,6 +4728,7 @@ async function registerEvents() {
         GENERATE_INTERCEPTOR_ORDER.STORY_SUMMARY,
     );
     events.on(event_types.GENERATION_STOPPED, () => {
+        autoSummary.stopReply();
         const { chatId } = getContext();
         cancelActiveRecall('generation-stopped', {
             retainForJoin: true,
@@ -4687,7 +4739,8 @@ async function registerEvents() {
         clearExtensionPrompt();
     });
     events.on(event_types.GENERATION_ENDED, (data) => {
-        notifyStorySummaryAfterAi(data, "generation_ended");
+        runSummaryEventEffect('auto-reply-end', () => autoSummary.observeReply('ended', data));
+        runSummaryEventEffect('gate-ended', () => notifyStorySummaryAfterAi(data, "generation_ended"));
         // stopGeneration() 会先触发 ENDED、再触发 STOPPED。这里不能销毁
         // 本轮身份，否则保存完成后到达的 interceptor 会重新 fallback 召回。
         clearExtensionPrompt();
@@ -4696,6 +4749,7 @@ async function registerEvents() {
     // 聊天删除时清理对应的服务器向量备份
     events.on(event_types.CHAT_DELETED, handleChatDeleted);
     events.on(event_types.GROUP_CHAT_DELETED, handleChatDeleted);
+    runSummaryEventEffect('init-buttons', initButtonsForAll);
 }
 
 async function unregisterEvents() {
@@ -4709,6 +4763,7 @@ async function unregisterEvents() {
 }
 
 async function runStorySummaryTeardown() {
+    autoSummary.reset();
     plotDiscussion.cancel();
     cancelActiveSummaryExecution();
     cancelRecallAndClearPrompt('unregistered');
@@ -4748,6 +4803,7 @@ async function runStorySummaryTeardown() {
 }
 
 async function deactivateCurrentChatStorySummary() {
+    autoSummary.reset();
     clearDeferredBackgroundTasks();
     cancelHideApplyTimer();
     cancelRecallAndClearPrompt('deactivated');
@@ -4981,9 +5037,27 @@ function showBackupManagerModal(initialFiles) {
 // Toggle 监听
 // ═══════════════════════════════════════════════════════════════════════════
 
+let storySummaryConfigLoad = null;
+
+async function activateStorySummary() {
+    autoSummaryConfigLoads++;
+    try {
+        await registerEvents();
+        storySummaryConfigLoad ??= loadConfigFromServer().catch(() => {
+            xbLog.warn(MODULE_ID, 'auto-summary: config-load-failed; using local cache');
+        }).finally(() => {
+            storySummaryConfigLoad = null;
+        });
+        await storySummaryConfigLoad;
+    } finally {
+        autoSummaryConfigLoads--;
+        runSummaryEventEffect('auto-config-ready', () => autoSummary.resume());
+    }
+}
+
 $(document).on("xiaobaix:storySummary:toggle", async (_e, enabled) => {
     if (enabled) {
-        await registerEvents();
+        await activateStorySummary();
         await handleChatChanged();
     } else {
         cancelActiveSummaryExecution();
@@ -5005,12 +5079,7 @@ $(document).on("xiaobaix:storySummary:toggle", async (_e, enabled) => {
 jQuery(() => {
     if (!getSettings().storySummary?.enabled) return;
     (async () => {
-        try {
-            await loadConfigFromServer();
-        } catch (e) {
-            xbLog.warn(MODULE_ID, "Failed to load server config before initialization; using local cache", e);
-        }
-        await registerEvents();
+        await activateStorySummary();
         initStateIntegration();
         maybePreloadTokenizer();
         await handleChatChanged();

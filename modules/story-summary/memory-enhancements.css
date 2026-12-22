@@ -5,6 +5,21 @@
     gap: 8px;
 }
 
+.auto-summary-status {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin: 0 0 12px;
+    padding: 5px 8px;
+    border-inline-start: 2px solid var(--bdr2);
+    color: var(--txt2);
+    font-size: .75rem;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+.auto-summary-status strong { flex: 0 0 auto; color: var(--txt); }
+
 #editor-struct > .memory-toolbar {
     position: sticky;
     top: 0;
