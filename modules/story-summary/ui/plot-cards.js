@@ -1,10 +1,21 @@
-import { DEFAULT_PLOT_CONTEXT_LIMIT, MAX_PLOT_CONTEXT_LIMIT, MIN_PLOT_CONTEXT_LIMIT, PLOT_CONTEXT_STEP, normalizePlotContextLimit } from '../data/plot-context.js';
+import {
+    DEFAULT_PLOT_CONTEXT_LIMIT, MAX_PLOT_CONTEXT_LIMIT, MIN_PLOT_CONTEXT_LIMIT, PLOT_CONTEXT_STEP,
+    PLOT_SUMMARY_RANGE, PLOT_HISTORY_RANGE, normalizePlotContextLimit, normalizePlotMemoryOptions,
+} from '../data/plot-context.js';
 
 const labels = { active: '进行中', paused: '已暂停', done: '已完成' };
 const contextNumber = new Intl.NumberFormat('en-US');
+const discussionMessageLimit = 100;
+const contextBounds = {
+    min: MIN_PLOT_CONTEXT_LIMIT, max: MAX_PLOT_CONTEXT_LIMIT, step: PLOT_CONTEXT_STEP, defaultValue: DEFAULT_PLOT_CONTEXT_LIMIT,
+};
 
 function isContextCount(value) {
     return Number.isSafeInteger(value) && value >= 0;
+}
+
+function isStatsObject(value) {
+    return value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function element(tag, className = '', text = '') {
@@ -33,6 +44,78 @@ function cardId() {
     return `plot-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
 }
 
+function createPlotRange(key, title, bounds, normalize, note) {
+    const input = element('input', 'plot-context-range');
+    input.id = `plot-${key}-range`;
+    input.type = 'range';
+    for (const attr of ['min', 'max', 'step']) input.setAttribute(attr, String(bounds[attr]));
+    const description = note ? element('p', 'memory-muted', note) : null;
+    if (description) description.id = `plot-${key}-help`;
+    input.setAttribute('aria-describedby', description ? `plot-context-help ${description.id}` : 'plot-context-help');
+    const label = element('label', '', title);
+    label.setAttribute('for', input.id);
+    const value = element('span', 'plot-context-value');
+    value.setAttribute('aria-hidden', 'true');
+    const head = element('div', 'plot-context-head');
+    head.append(label, value);
+    const ticks = element('div', 'plot-context-ticks');
+    ticks.setAttribute('aria-hidden', 'true');
+    ticks.append(element('span', '', contextNumber.format(bounds.min)), element('span', '', contextNumber.format(bounds.max)));
+    const group = element('div', 'plot-context-settings');
+    group.append(head, input, ticks);
+    if (description) group.append(description);
+
+    const read = () => normalize(Number(input.value));
+    function update() {
+        const text = `${contextNumber.format(read())} 字符`;
+        value.textContent = text;
+        input.setAttribute('aria-valuetext', text);
+    }
+    function reset() {
+        input.value = String(bounds.defaultValue);
+        update();
+    }
+    input.addEventListener('input', update);
+    return { group, input, read, reset };
+}
+
+function createPlotSource(id, title) {
+    const label = element('label', 'plot-memory-source');
+    const input = element('input');
+    input.id = id;
+    input.type = 'checkbox';
+    input.setAttribute('aria-describedby', 'plot-memory-sources-help');
+    label.append(input, element('span', '', title));
+    return { label, input };
+}
+
+function memoryBudgetStats(info, range, counts, windowOmitted = false) {
+    if (!isStatsObject(info)) return windowOmitted ? ['有省略'] : [];
+    const stats = [];
+    if (isContextCount(info.chars)) {
+        const validLimit = isContextCount(info.limit) && info.limit >= range.min && info.limit <= range.max
+            && (info.limit - range.min) % range.step === 0;
+        const limit = validLimit ? ` / ${contextNumber.format(info.limit)}` : '';
+        stats.push(`${contextNumber.format(info.chars)}${limit} 字符`);
+    }
+    for (const [key, label] of counts) {
+        if (isContextCount(info[key])) stats.push(`${contextNumber.format(info[key])} 条${label}`);
+    }
+    if (info.omitted === true || windowOmitted) stats.push('有省略');
+    return stats;
+}
+
+function memorySourceStats(info) {
+    if (!isStatsObject(info)) return [];
+    if (info.enabled === false) return ['未开启'];
+    const stats = [];
+    if (isContextCount(info.chars)) stats.push(`${contextNumber.format(info.chars)} 字符`);
+    if (isContextCount(info.omittedFields) && info.omittedFields > 0) {
+        stats.push(`省略 ${contextNumber.format(info.omittedFields)} 个字段`);
+    }
+    return stats;
+}
+
 export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, postMessage, onCount = () => {}, confirmDiscard = () => true }) {
     let chatId = '';
     let floor = null;
@@ -56,34 +139,34 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
     const discussion = element('section', 'plot-section');
-    discussion.append(element('h3', '', '讨论剧情'), element('p', 'memory-muted', '可多轮商量；讨论过长时只参考最近部分内容。讨论不会自动制卡或保存；切换聊天会清空讨论。'));
+    discussion.append(element('h3', '', '讨论剧情'), element('p', 'memory-muted', '可多轮商量，不会自动制卡或保存；切换聊天会清空讨论。'));
     const transcript = element('div', 'plot-transcript');
     transcript.setAttribute('aria-label', '讨论记录');
     const composer = element('textarea', 'plot-composer');
     composer.placeholder = '例如：我希望两人在秋天重逢，但先铺垫一次误会……';
     composer.setAttribute('aria-label', '讨论内容');
-    const contextRange = element('input', 'plot-context-range');
-    contextRange.id = 'plot-context-range';
-    contextRange.type = 'range';
-    contextRange.setAttribute('min', String(MIN_PLOT_CONTEXT_LIMIT));
-    contextRange.setAttribute('max', String(MAX_PLOT_CONTEXT_LIMIT));
-    contextRange.setAttribute('step', String(PLOT_CONTEXT_STEP));
-    contextRange.setAttribute('aria-describedby', 'plot-context-help');
-    const contextLabel = element('label', '', '近期正文上限');
-    contextLabel.setAttribute('for', contextRange.id);
-    const contextValue = element('span', 'plot-context-value');
-    contextValue.setAttribute('aria-hidden', 'true');
-    const contextHead = element('div', 'plot-context-head');
-    contextHead.append(contextLabel, contextValue);
-    const contextTicks = element('div', 'plot-context-ticks');
-    contextTicks.setAttribute('aria-hidden', 'true');
-    contextTicks.append(element('span', '', contextNumber.format(MIN_PLOT_CONTEXT_LIMIT)), element('span', '', contextNumber.format(MAX_PLOT_CONTEXT_LIMIT)));
-    const contextHelp = element('p', 'memory-muted', '只限制附带的近期正文，不是模型 token 上限。调高会增加用量，请确认模型上下文窗口足够。');
+    const memorySettings = element('details', 'plot-memory-settings');
+    const settingsBody = element('div', 'plot-memory-settings-body');
+    const contextHelp = element('p', 'memory-muted', '仅影响下次请求。上限按字符计，非 token；附带总量越大，模型开销越高。');
     contextHelp.id = 'plot-context-help';
-    const contextSettings = element('div', 'plot-context-settings');
-    contextSettings.append(contextHead, contextRange, contextTicks, contextHelp);
-    contextRange.addEventListener('input', updateContextValue);
-    resetContextLimit();
+    const context = createPlotRange('context', '近期正文上限', contextBounds, normalizePlotContextLimit);
+    const summary = createPlotRange('summary', '历史总结上限', PLOT_SUMMARY_RANGE,
+        summaryLimit => normalizePlotMemoryOptions({ summaryLimit }).summaryLimit, '设为 0 不附带事件和事实。');
+    const history = createPlotRange('history', '讨论记忆上限', PLOT_HISTORY_RANGE,
+        historyLimit => normalizePlotMemoryOptions({ historyLimit }).historyLimit, `优先当前问题，最多最近 ${discussionMessageLimit} 条消息。`);
+    const ranges = [context, summary, history];
+    const rangesGroup = element('div', 'plot-memory-ranges');
+    rangesGroup.append(...ranges.map(range => range.group));
+    const profiles = createPlotSource('plot-include-profiles', '读取人物底稿');
+    const lore = createPlotSource('plot-include-lore', '读取世界观设定');
+    const sources = [profiles, lore];
+    const sourcesGroup = element('div', 'plot-memory-sources');
+    sourcesGroup.append(...sources.map(source => source.label));
+    const sourcesHelp = element('p', 'memory-muted', '仅附带已确认的常驻内容，各自沿用注入设置的预算。');
+    sourcesHelp.id = 'plot-memory-sources-help';
+    settingsBody.append(contextHelp, rangesGroup, sourcesGroup, sourcesHelp);
+    memorySettings.append(element('summary', '', '讨论资料设置 · 上限与来源'), settingsBody);
+    resetMemorySettings();
     const contextResult = element('div', 'plot-context-result');
     contextResult.setAttribute('role', 'status');
     contextResult.hidden = true;
@@ -99,14 +182,14 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
     restartConfirmation.setAttribute('aria-describedby', 'plot-restart-note');
     restart.setAttribute('aria-controls', restartConfirmation.id);
     setRestartConfirmation(false);
-    const restartNote = element('p', 'memory-muted', '清空讨论记录、未发送内容和上次请求信息；如有请求正在处理，也会取消。保留正文上限、时间卡草稿和全部编辑，不影响已保存卡片、聊天或总结。');
+    const restartNote = element('p', 'memory-muted', '清空讨论记录、未发送内容和上次请求信息，并取消在途请求。保留全部上限、来源开关、草稿和编辑，不影响已保存卡片、聊天或总结。');
     restartNote.id = 'plot-restart-note';
     const keepDiscussion = button('取消清空', closeRestartConfirmation);
     const restartActions = element('div', 'plot-actions');
     restartActions.append(keepDiscussion, button('确认清空讨论', restartDiscussion, 'btn btn-sm btn-del'));
     restartConfirmation.append(restartNote, restartActions);
     discussionActions.append(send, draft, cancel, restart);
-    discussion.append(transcript, composer, contextSettings, discussionActions, restartConfirmation, contextResult);
+    discussion.append(transcript, composer, discussionActions, restartConfirmation, memorySettings, contextResult);
 
     const editorArea = element('section', 'plot-section plot-editor');
     const listSection = element('section', 'plot-section');
@@ -151,7 +234,7 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
         cancel.hidden = !pending;
         restart.disabled = !ready || confirmingRestart;
         composer.disabled = !ready;
-        contextRange.disabled = !ready || Boolean(pending);
+        for (const control of [...ranges, ...sources]) control.input.disabled = !ready || Boolean(pending);
         create.disabled = !ready || savePending || Boolean(editor) || pending?.mode === 'draft';
         save.disabled = !ready || savePending || conflict || Boolean(editor) || pending?.mode === 'draft' || !dirty();
         discard.disabled = savePending || (!dirty() && !editor && !conflict);
@@ -171,25 +254,37 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
         transcript.scrollTop = transcript.scrollHeight;
     }
 
-    function readContextLimit() {
-        return normalizePlotContextLimit(Number(contextRange.value));
+    function resetMemorySettings() {
+        for (const range of ranges) range.reset();
+        for (const source of sources) source.input.checked = false;
     }
 
-    function updateContextValue() {
-        const text = `${contextNumber.format(readContextLimit())} 字符`;
-        contextValue.textContent = text;
-        contextRange.setAttribute('aria-valuetext', text);
+    function renderRequestInfo(contextInfo, memoryInfo, historyWindowOmitted) {
+        contextResult.replaceChildren();
+        renderContextInfo(contextInfo);
+        renderMemoryInfo(memoryInfo, historyWindowOmitted);
+        contextResult.hidden = !contextResult.firstChild;
     }
 
-    function resetContextLimit() {
-        contextRange.value = String(DEFAULT_PLOT_CONTEXT_LIMIT);
-        updateContextValue();
+    function renderMemoryInfo(info, historyWindowOmitted) {
+        const statsInfo = isStatsObject(info) ? info : {};
+        const summaryStats = isStatsObject(statsInfo.summary) && statsInfo.summary.limit === 0
+            ? ['未附带']
+            : memoryBudgetStats(statsInfo.summary, PLOT_SUMMARY_RANGE, [['events', '事件'], ['facts', '事实']]);
+        const sources = [
+            ['历史总结', summaryStats],
+            ['讨论记忆', memoryBudgetStats(statsInfo.history, PLOT_HISTORY_RANGE, [['count', '消息']], historyWindowOmitted)],
+            ['人物底稿', memorySourceStats(statsInfo.profiles)],
+            ['世界观设定', memorySourceStats(statsInfo.lore)],
+        ].filter(([, stats]) => stats.length);
+        if (!sources.length) return;
+        const lines = element('div', 'plot-memory-readout');
+        for (const [label, stats] of sources) lines.append(element('p', '', `${label}：${stats.join(' · ')}`));
+        contextResult.append(element('strong', '', '上次请求附带记忆'), lines);
     }
 
     function renderContextInfo(info) {
-        contextResult.replaceChildren();
-        contextResult.hidden = true;
-        if (!info || typeof info !== 'object' || Array.isArray(info)) return;
+        if (!isStatsObject(info)) return;
 
         const stats = [];
         if (info.floorCount === 0) stats.push('未附带正文楼层');
@@ -222,7 +317,6 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
                 : '需要更多正文时，可在模型窗口允许时调高滑块。';
             contextResult.append(element('p', '', `${omissions.join('；')}。${guidance}`));
         }
-        contextResult.hidden = false;
     }
 
     function renderList() {
@@ -266,13 +360,19 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
             return;
         }
         const requestId = `plot-${Date.now()}-${++sequence}`;
-        const contextLimit = readContextLimit();
-        pending = { chatId, requestId, mode };
-        renderContextInfo();
+        const contextLimit = context.read();
+        const memoryOptions = normalizePlotMemoryOptions({
+            summaryLimit: Number(summary.input.value),
+            historyLimit: Number(history.input.value),
+            includeProfiles: profiles.input.checked,
+            includeLore: lore.input.checked,
+        });
+        pending = { chatId, requestId, mode, historyWindowOmitted: messages.length > discussionMessageLimit };
+        renderRequestInfo();
         renderMessages();
         renderList();
         say(mode === 'draft' ? '正在生成草稿，可以取消；结果不会自动保存。' : '正在等待讨论回复，可以取消。');
-        postMessage('PLOT_DISCUSS', { chatId, requestId, messages: copy(messages.slice(-100)), mode, contextLimit });
+        postMessage('PLOT_DISCUSS', { chatId, requestId, messages: copy(messages.slice(-discussionMessageLimit)), mode, contextLimit, ...memoryOptions });
     }
 
     function abortPendingRequest() {
@@ -313,7 +413,7 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
         abortPendingRequest();
         messages = [];
         composer.value = '';
-        renderContextInfo();
+        renderRequestInfo();
         say('已清空讨论，可以重新开始。');
         renderMessages();
         renderList();
@@ -322,7 +422,7 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
 
     function handleResult(result) {
         if (!pending || result?.chatId !== chatId || result.chatId !== pending.chatId || result.requestId !== pending.requestId) return;
-        const mode = pending.mode;
+        const { mode, historyWindowOmitted } = pending;
         pending = null;
         if (result.error) {
             say(`请求失败：${result.error}。讨论仍在，可重试。`, true);
@@ -332,7 +432,7 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
             say('未收到讨论回复；讨论仍在，可重试。', true);
         } else {
             if (typeof result.reply === 'string' && result.reply.trim()) messages.push({ role: 'assistant', content: result.reply });
-            renderContextInfo(result.contextInfo);
+            renderRequestInfo(result.contextInfo, result.memoryInfo, historyWindowOmitted);
             if (mode === 'draft') {
                 if (editor) say('已有未完成的编辑，未覆盖草稿。请先处理当前编辑。', true);
                 else {
@@ -485,8 +585,8 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
             base = [];
             working = [];
             messages = [];
-            resetContextLimit();
-            renderContextInfo();
+            resetMemorySettings();
+            renderRequestInfo();
             savePending = false;
             sentSnapshot = null;
             conflict = false;

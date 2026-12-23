@@ -114,15 +114,24 @@
 .plot-composer, .plot-field input, .plot-field textarea { width: 100%; min-width: 0; border: 1px solid var(--bdr2); border-radius: 6px; padding: 9px 10px; background: var(--bg3); color: var(--txt); font: inherit; font-size: .82rem; line-height: 1.6; }
 .plot-composer, .plot-field textarea { min-height: 72px; resize: vertical; }
 .plot-composer::placeholder, .plot-field input::placeholder { color: var(--txt3); opacity: 1; }
-.plot-context-settings { display: grid; gap: 4px; min-width: 0; }
+.plot-memory-settings { min-width: 0; border: 1px solid var(--bdr2); border-radius: 8px; background: var(--bg3); }
+.plot-memory-settings > summary { padding: 9px 10px; color: var(--txt2); font-size: .82rem; font-weight: 600; cursor: pointer; }
+.plot-memory-settings-body { display: grid; gap: 9px; padding: 0 10px 10px; }
+.plot-memory-ranges { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 16px; }
+.plot-context-settings { display: grid; align-content: start; gap: 4px; min-width: 0; }
 .plot-context-head, .plot-context-ticks { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; }
 .plot-context-head { align-items: baseline; color: var(--txt2); font-size: .82rem; }
 .plot-context-value { color: var(--txt); font-weight: 600; font-variant-numeric: tabular-nums; }
 .plot-context-range { width: 100%; min-width: 0; height: 30px; margin: 0; accent-color: var(--acc); }
 .plot-context-range:disabled { opacity: .5; cursor: not-allowed; }
 .plot-context-ticks { color: var(--txt3); font-size: .72rem; }
+.plot-memory-sources { display: flex; flex-wrap: wrap; gap: 2px 16px; }
+.plot-memory-source { display: flex; align-items: center; gap: 7px; min-height: 32px; color: var(--txt); font-size: .82rem; cursor: pointer; }
+.plot-memory-source input { width: 1rem; height: 1rem; margin: 0; accent-color: var(--acc); }
+.plot-memory-source input:disabled + span { color: var(--txt3); }
 .plot-context-result { display: grid; gap: 3px; min-width: 0; padding: 7px 9px; border-inline-start: 2px solid var(--bdr2); background: var(--bg3); color: var(--txt2); font-size: .78rem; line-height: 1.6; overflow-wrap: anywhere; }
 .plot-context-result strong { color: var(--txt); }
+.plot-memory-readout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 12px; }
 .plot-restart-confirmation { display: grid; gap: 8px; min-width: 0; padding: 10px; border: 1px solid var(--bdr2); border-radius: 6px; }
 .plot-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .plot-actions button:disabled, .plot-section-head button:disabled { opacity: .5; cursor: not-allowed; }
@@ -143,6 +152,10 @@
     .memory-profile-field { padding: 9px; }
     .plot-modal-box { width: 100%; max-width: 100%; }
     .plot-section { padding: 11px; }
+    .plot-memory-settings > summary { min-height: 44px; padding-block: 12px; }
+    .plot-memory-ranges, .plot-memory-readout { grid-template-columns: minmax(0, 1fr); }
+    .plot-context-settings { gap: 0; }
     .plot-context-range { height: 44px; }
+    .plot-memory-source { min-height: 44px; }
     .plot-actions .btn, .plot-section-head .btn { min-height: 36px; }
 }

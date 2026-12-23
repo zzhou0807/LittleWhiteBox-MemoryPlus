@@ -1,11 +1,11 @@
 import { mergeProfileUpdates, normalizeProfiles, stampEditedProfiles } from '../../modules/story-summary/data/character-profiles.js';
 import { stampEditedSummaryEvents } from '../../modules/story-summary/data/events.js';
 import { mergeLoreUpdates, normalizeLore, stampEditedLore } from '../../modules/story-summary/data/world-lore.js';
-import { buildPlotContext } from '../../modules/story-summary/generate/plot-discussion.js';
+import { buildPlotRequest } from '../../modules/story-summary/generate/plot-discussion.js';
 
 const frame = document.getElementById('preview');
 const status = document.getElementById('status');
-let config = { trigger: { enabled: false, injectionMode: 'auto', injectionDepth: 4, profileCharBudget: 8000, role: 'system' }, vector: { enabled: false } };
+let config = { trigger: { enabled: false, injectionMode: 'auto', injectionDepth: 4, profileCharBudget: 8000, loreCharBudget: 4000, role: 'system' }, vector: { enabled: false } };
 const summary = {
     chatId: 'local-fiction-fixture',
     plotFloor: 37,
@@ -103,6 +103,7 @@ window.addEventListener('message', event => {
         const key = `${data.chatId}:${data.requestId}`;
         const timer = setTimeout(() => {
             plotRequests.delete(key);
+            if (data.chatId !== summary.chatId) return;
             const result = { chatId: data.chatId, requestId: data.requestId };
             if (scenario === 'error') result.error = '这是预览沙盒模拟的失败，可重试。';
             else if (data.mode === 'draft') {
@@ -110,8 +111,26 @@ window.addEventListener('message', event => {
                 result.card = { title: '药谷的秋日约定', targetTime: '入秋后的集市', goal: '林舟与青岚在完成调查后重逢，并重新确认同行的约定。', conditions: ['药谷调查告一段落', '两人都愿意赴约'], foreshadow: ['旅途中提到秋日集市'], avoid: ['不要跳过中间旅程', '不要替角色决定感情'], targetFloor: null, leadFloors: 10, status: 'active' };
             } else result.reply = '可以先让旅途中出现与秋日集市有关的线索。你希望重逢前发生什么，或有哪些情节需要避免？';
             if (!result.error) {
-                const chat = data.chatId === 'local-fiction-fixture' ? previewPlotChat : [];
-                result.contextInfo = buildPlotContext(chat, summary.lastSummarizedMesId, data.contextLimit).contextInfo;
+                const isFixtureChat = data.chatId === 'local-fiction-fixture';
+                try {
+                    const { contextInfo, memoryInfo } = buildPlotRequest({
+                        messages: data.messages,
+                        mode: data.mode,
+                        chat: isFixtureChat ? previewPlotChat : [],
+                        json: isFixtureChat ? summary : {},
+                        lastSummarizedMesId: isFixtureChat ? summary.lastSummarizedMesId : -1,
+                        contextLimit: data.contextLimit,
+                        summaryLimit: data.summaryLimit,
+                        historyLimit: data.historyLimit,
+                        includeProfiles: data.includeProfiles,
+                        includeLore: data.includeLore,
+                        trigger: config.trigger,
+                    });
+                    result.contextInfo = contextInfo;
+                    result.memoryInfo = memoryInfo;
+                } catch {
+                    result.error = '预览沙盒无法构建讨论请求，可重试。';
+                }
             }
             send('PLOT_RESULT', result);
         }, scenario === 'slow' ? 5000 : 350);

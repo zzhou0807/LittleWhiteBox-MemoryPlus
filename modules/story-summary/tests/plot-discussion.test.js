@@ -29,7 +29,7 @@ test('bounded multi-turn prompts anchor relative story time and exclude cards fr
     assert.match(prompt[0].content, /已发生/);
     assert.doesNotMatch(prompt[0].content, /找到信物/);
     assert.deepEqual(prompt.slice(1).map(item => item.role), ['user', 'assistant', 'user']);
-    assert.equal(prompt[1].content.length, 2000);
+    assert.equal(prompt[1].content, messages[0].content);
     assert.match(prompt.at(-1).content, /只输出草稿/);
     assert.match(prompt.at(-1).content, /1-3 条可自然形成的前置条件/);
     assert.match(prompt.at(-1).content, /非剧透铺垫/);

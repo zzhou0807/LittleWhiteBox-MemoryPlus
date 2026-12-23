@@ -227,11 +227,11 @@ test('summary JSON and multi-turn discussion are independently bounded and prese
     const clipped = work.calls[1].messages.at(-1).content;
     assert.ok(clipped.length <= 12000);
     assert.match(clipped, /^长问题开头问+〔…中间省略…〕问+最重要的末尾要求🧭$/u);
-    await work.discuss('question-before-window', { messages: [{ role: 'user', content: latestQuestion },
+    await work.discuss('question-before-recent-replies', { messages: [{ role: 'user', content: latestQuestion },
         ...Array.from({ length: 24 }, (unused, index) => ({ role: 'assistant', content: `提案${index}` }))] });
     assert.equal(work.calls[2].messages[1].content, latestQuestion);
     assert.match(work.calls[2].messages[2].content, /提案23/);
-    assert.doesNotMatch(work.calls[2].messages[2].content, /^提案0\n/);
+    assert.match(work.calls[2].messages[2].content, /^提案0\n\n/);
 });
 
 test('a live chat stream tells the user to wait rather than sending incomplete or stale story', async () => {
@@ -241,6 +241,7 @@ test('a live chat stream tells the user to wait rather than sending incomplete o
     assert.equal(work.calls.length, 0);
     assert.match(work.results[0].error, /等回复完成后再试/);
     assert.equal(work.results[0].contextInfo, undefined);
+    assert.equal(work.results[0].memoryInfo, undefined);
     work.live.context.chat[1].mes = '最新回复已经完成并宣布东渡口';
     work.live.context.streamingProcessor.isFinished = true;
     await work.discuss('finished');
@@ -253,14 +254,22 @@ test('a live chat stream tells the user to wait rather than sending incomplete o
 
 test('cancel allows an immediate fresh request, and late replies or cross-chat input cannot escape their chat', async () => {
     const pending = [];
-    const work = fixture({ chat: [{ mes: 'A的私密旧正文' }], generate: () => new Promise(resolve => pending.push(resolve)) });
-    const oldRequest = work.discuss('before-reset');
+    const work = fixture({
+        chat: [{ mes: 'A的私密旧正文' }],
+        store: { json: { events: [{ summary: 'A的私密旧摘要' }], profiles: [{ name: 'A的私密人物', fields: { background: '旧底稿' } }] } },
+        generate: () => new Promise(resolve => pending.push(resolve)),
+    });
+    const oldRequest = work.discuss('before-reset', { includeProfiles: true });
+    assert.match(work.calls[0].messages[0].content, /A的私密旧摘要[\s\S]*A的私密人物/);
     assert.equal(work.controller.cancel('A', 'before-reset'), true);
     assert.equal(work.calls[0].signal.aborted, true);
     work.live.context.chat = [{ mes: 'A reset后的最新正文' }];
-    const freshRequest = work.discuss('after-reset');
+    work.live.store = { json: { events: [{ summary: 'A reset后的摘要' }] } };
+    const freshRequest = work.discuss('after-reset', { includeProfiles: true });
     assert.equal(work.calls.length, 2);
     assert.match(bodyText(work.calls[1]), /A reset后的最新正文/);
+    assert.match(work.calls[1].messages[0].content, /A reset后的摘要/);
+    assert.doesNotMatch(work.calls[1].messages[0].content, /A的私密旧摘要|A的私密人物/);
     pending[0]('过期回复');
     await oldRequest;
     assert.equal(work.results.length, 0);
@@ -268,6 +277,7 @@ test('cancel allows an immediate fresh request, and late replies or cross-chat i
     pending[1]('新会话回复');
     await freshRequest;
     assert.deepEqual(work.results.map(result => result.requestId), ['after-reset']);
+    assert.deepEqual(work.results[0].memoryInfo.profiles, { enabled: true, chars: 0, omittedFields: 0 });
 
     const switchedRequest = work.discuss('switching');
     work.live.context = { chatId: 'B', chat: [{ mes: 'B的独立正文' }] };
@@ -280,10 +290,11 @@ test('cancel allows an immediate fresh request, and late replies or cross-chat i
     const otherRequest = work.discuss('other-chat', { chatId: 'B' });
     assert.match(work.calls[3].messages[0].content, /B的独立摘要/);
     assert.match(bodyText(work.calls[3]), /B的独立正文/);
-    assert.doesNotMatch(work.calls[3].messages[0].content, /A的私密旧正文|A reset/);
+    assert.doesNotMatch(work.calls[3].messages[0].content, /A的私密|A reset/);
     pending[3]('B的安全回复');
     await otherRequest;
     assert.deepEqual(work.results.map(result => result.chatId), ['A', 'B']);
+    assert.equal(work.results[1].memoryInfo.summary.events, 1);
 });
 
 test('model context errors suggest a smaller slider without retrying or exposing model details', async () => {
@@ -298,7 +309,9 @@ test('model context errors suggest a smaller slider without retrying or exposing
         assert.equal(work.calls.length, 1);
         assert.equal(work.results.length, 1);
         assert.match(work.results[0].error, /调小.*滑块.*重试/);
+        assert.match(work.results[0].error, /剧情正文、历史总结或讨论历史.*关闭人物底稿、世界观/);
         assertContextLength(work.calls[0], work.results[0].contextInfo);
+        assert.equal(work.results[0].memoryInfo.history.chars, question[0].content.length);
         assert.doesNotMatch(JSON.stringify(work.results[0]), /secret|private prompt|context_length_exceeded|聊天私密原文/i);
     }
     const slow = fixture({ generate: () => new Promise(() => {}), timeoutMs: 15 });
