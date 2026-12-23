@@ -1,6 +1,7 @@
 import { mergeProfileUpdates, normalizeProfiles, stampEditedProfiles } from '../../modules/story-summary/data/character-profiles.js';
 import { stampEditedSummaryEvents } from '../../modules/story-summary/data/events.js';
 import { mergeLoreUpdates, normalizeLore, stampEditedLore } from '../../modules/story-summary/data/world-lore.js';
+import { buildPlotContext } from '../../modules/story-summary/generate/plot-discussion.js';
 
 const frame = document.getElementById('preview');
 const status = document.getElementById('status');
@@ -41,6 +42,11 @@ const summary = {
 };
 const plotChats = new Map([[summary.chatId, summary.plotCards], ['local-fiction-second', []]]);
 const plotRequests = new Map();
+const previewPlotChat = Array.from({ length: summary.plotFloor + 1 }, (_entry, floor) => ({
+    name: floor % 2 ? '青岚' : '林舟',
+    is_user: floor % 2 === 0,
+    mes: `第 ${floor} 楼的虚构正文。${'雾在药谷的山脊间浮动，两位旅人沿石阶往上走。'.repeat(130 + (floor % 4) * 30)}两人决定在秋日集市重逢。`,
+}));
 
 function send(type, payload = {}) {
     frame.contentWindow.postMessage({ source: 'LittleWhiteBox', type, ...payload }, location.origin);
@@ -103,6 +109,10 @@ window.addEventListener('message', event => {
                 result.reply = '我整理了一张草稿。请核对故事时点、前置条件和避免事项。';
                 result.card = { title: '药谷的秋日约定', targetTime: '入秋后的集市', goal: '林舟与青岚在完成调查后重逢，并重新确认同行的约定。', conditions: ['药谷调查告一段落', '两人都愿意赴约'], foreshadow: ['旅途中提到秋日集市'], avoid: ['不要跳过中间旅程', '不要替角色决定感情'], targetFloor: null, leadFloors: 10, status: 'active' };
             } else result.reply = '可以先让旅途中出现与秋日集市有关的线索。你希望重逢前发生什么，或有哪些情节需要避免？';
+            if (!result.error) {
+                const chat = data.chatId === 'local-fiction-fixture' ? previewPlotChat : [];
+                result.contextInfo = buildPlotContext(chat, summary.lastSummarizedMesId, data.contextLimit).contextInfo;
+            }
             send('PLOT_RESULT', result);
         }, scenario === 'slow' ? 5000 : 350);
         plotRequests.set(key, timer);

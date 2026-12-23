@@ -1,4 +1,11 @@
+import { DEFAULT_PLOT_CONTEXT_LIMIT, MAX_PLOT_CONTEXT_LIMIT, MIN_PLOT_CONTEXT_LIMIT, PLOT_CONTEXT_STEP, normalizePlotContextLimit } from '../data/plot-context.js';
+
 const labels = { active: '进行中', paused: '已暂停', done: '已完成' };
+const contextNumber = new Intl.NumberFormat('en-US');
+
+function isContextCount(value) {
+    return Number.isSafeInteger(value) && value >= 0;
+}
 
 function element(tag, className = '', text = '') {
     const node = document.createElement(tag);
@@ -55,12 +62,51 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
     const composer = element('textarea', 'plot-composer');
     composer.placeholder = '例如：我希望两人在秋天重逢，但先铺垫一次误会……';
     composer.setAttribute('aria-label', '讨论内容');
+    const contextRange = element('input', 'plot-context-range');
+    contextRange.id = 'plot-context-range';
+    contextRange.type = 'range';
+    contextRange.setAttribute('min', String(MIN_PLOT_CONTEXT_LIMIT));
+    contextRange.setAttribute('max', String(MAX_PLOT_CONTEXT_LIMIT));
+    contextRange.setAttribute('step', String(PLOT_CONTEXT_STEP));
+    contextRange.setAttribute('aria-describedby', 'plot-context-help');
+    const contextLabel = element('label', '', '近期正文上限');
+    contextLabel.setAttribute('for', contextRange.id);
+    const contextValue = element('span', 'plot-context-value');
+    contextValue.setAttribute('aria-hidden', 'true');
+    const contextHead = element('div', 'plot-context-head');
+    contextHead.append(contextLabel, contextValue);
+    const contextTicks = element('div', 'plot-context-ticks');
+    contextTicks.setAttribute('aria-hidden', 'true');
+    contextTicks.append(element('span', '', contextNumber.format(MIN_PLOT_CONTEXT_LIMIT)), element('span', '', contextNumber.format(MAX_PLOT_CONTEXT_LIMIT)));
+    const contextHelp = element('p', 'memory-muted', '只限制附带的近期正文，不是模型 token 上限。调高会增加用量，请确认模型上下文窗口足够。');
+    contextHelp.id = 'plot-context-help';
+    const contextSettings = element('div', 'plot-context-settings');
+    contextSettings.append(contextHead, contextRange, contextTicks, contextHelp);
+    contextRange.addEventListener('input', updateContextValue);
+    resetContextLimit();
+    const contextResult = element('div', 'plot-context-result');
+    contextResult.setAttribute('role', 'status');
+    contextResult.hidden = true;
     const discussionActions = element('div', 'plot-actions');
     const send = button('发送讨论', () => request('chat'), 'btn btn-sm btn-p');
     const draft = button('根据讨论生成草稿', () => request('draft'));
     const cancel = button('取消请求', cancelRequest);
-    discussionActions.append(send, draft, cancel);
-    discussion.append(transcript, composer, discussionActions);
+    const restart = button('重新讨论', openRestartConfirmation);
+    const restartConfirmation = element('div', 'plot-restart-confirmation');
+    restartConfirmation.id = 'plot-restart-confirmation';
+    restartConfirmation.setAttribute('role', 'group');
+    restartConfirmation.setAttribute('aria-label', '重新讨论确认');
+    restartConfirmation.setAttribute('aria-describedby', 'plot-restart-note');
+    restart.setAttribute('aria-controls', restartConfirmation.id);
+    setRestartConfirmation(false);
+    const restartNote = element('p', 'memory-muted', '清空讨论记录、未发送内容和上次请求信息；如有请求正在处理，也会取消。保留正文上限、时间卡草稿和全部编辑，不影响已保存卡片、聊天或总结。');
+    restartNote.id = 'plot-restart-note';
+    const keepDiscussion = button('取消清空', closeRestartConfirmation);
+    const restartActions = element('div', 'plot-actions');
+    restartActions.append(keepDiscussion, button('确认清空讨论', restartDiscussion, 'btn btn-sm btn-del'));
+    restartConfirmation.append(restartNote, restartActions);
+    discussionActions.append(send, draft, cancel, restart);
+    discussion.append(transcript, composer, contextSettings, discussionActions, restartConfirmation, contextResult);
 
     const editorArea = element('section', 'plot-section plot-editor');
     const listSection = element('section', 'plot-section');
@@ -99,10 +145,13 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
 
     function updateControls() {
         const ready = Boolean(chatId && available);
-        send.disabled = !ready || Boolean(pending);
-        draft.disabled = !ready || Boolean(pending) || Boolean(editor) || savePending;
+        const confirmingRestart = !restartConfirmation.hidden;
+        send.disabled = !ready || Boolean(pending) || confirmingRestart;
+        draft.disabled = send.disabled || Boolean(editor) || savePending;
         cancel.hidden = !pending;
+        restart.disabled = !ready || confirmingRestart;
         composer.disabled = !ready;
+        contextRange.disabled = !ready || Boolean(pending);
         create.disabled = !ready || savePending || Boolean(editor) || pending?.mode === 'draft';
         save.disabled = !ready || savePending || conflict || Boolean(editor) || pending?.mode === 'draft' || !dirty();
         discard.disabled = savePending || (!dirty() && !editor && !conflict);
@@ -120,6 +169,60 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
             transcript.append(item);
         }
         transcript.scrollTop = transcript.scrollHeight;
+    }
+
+    function readContextLimit() {
+        return normalizePlotContextLimit(Number(contextRange.value));
+    }
+
+    function updateContextValue() {
+        const text = `${contextNumber.format(readContextLimit())} 字符`;
+        contextValue.textContent = text;
+        contextRange.setAttribute('aria-valuetext', text);
+    }
+
+    function resetContextLimit() {
+        contextRange.value = String(DEFAULT_PLOT_CONTEXT_LIMIT);
+        updateContextValue();
+    }
+
+    function renderContextInfo(info) {
+        contextResult.replaceChildren();
+        contextResult.hidden = true;
+        if (!info || typeof info !== 'object' || Array.isArray(info)) return;
+
+        const stats = [];
+        if (info.floorCount === 0) stats.push('未附带正文楼层');
+        else {
+            if (isContextCount(info.firstFloor) && isContextCount(info.lastFloor) && info.firstFloor <= info.lastFloor) {
+                stats.push(info.firstFloor === info.lastFloor ? `#${info.firstFloor}` : `#${info.firstFloor} 至 #${info.lastFloor}`);
+            }
+            if (isContextCount(info.floorCount)) stats.push(`共 ${contextNumber.format(info.floorCount)} 楼`);
+            if (isContextCount(info.unsummarizedCount) && info.unsummarizedCount > 0) {
+                stats.push(`含 ${contextNumber.format(info.unsummarizedCount)} 楼未总结正文`);
+            }
+        }
+        if (isContextCount(info.chars)) stats.push(`${contextNumber.format(info.chars)} 字符`);
+
+        const omissions = [];
+        const partialFloors = Array.isArray(info.partialFloors) ? [...new Set(info.partialFloors.filter(isContextCount))] : [];
+        if (partialFloors.length) omissions.push(`${partialFloors.map(partialFloor => `#${partialFloor}`).join('、')} 有部分省略，已保留结尾`);
+        if (isContextCount(info.omittedUnsummarized) && info.omittedUnsummarized > 0) {
+            omissions.push(`另有 ${contextNumber.format(info.omittedUnsummarized)} 楼未总结正文整楼省略`);
+        }
+        if (!stats.length && !omissions.length) return;
+        if (isContextCount(info.limit) && normalizePlotContextLimit(info.limit) === info.limit) {
+            stats.push(`上限 ${contextNumber.format(info.limit)} 字符`);
+        }
+        contextResult.append(element('strong', '', '上次请求附带正文'));
+        if (stats.length) contextResult.append(element('p', '', stats.join(' · ')));
+        if (omissions.length) {
+            const guidance = info.limit === MAX_PLOT_CONTEXT_LIMIT
+                ? '已达可选上限，需要时可在讨论中简要补充遗漏情节。'
+                : '需要更多正文时，可在模型窗口允许时调高滑块。';
+            contextResult.append(element('p', '', `${omissions.join('；')}。${guidance}`));
+        }
+        contextResult.hidden = false;
     }
 
     function renderList() {
@@ -149,7 +252,7 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
     }
 
     function request(mode) {
-        if (!chatId || !available || pending || (mode === 'draft' && (editor || savePending))) return;
+        if (!chatId || !available || pending || !restartConfirmation.hidden || (mode === 'draft' && (editor || savePending))) return;
         const text = composer.value.trim();
         if (text) {
             messages.push({ role: 'user', content: text });
@@ -163,23 +266,62 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
             return;
         }
         const requestId = `plot-${Date.now()}-${++sequence}`;
+        const contextLimit = readContextLimit();
         pending = { chatId, requestId, mode };
+        renderContextInfo();
         renderMessages();
         renderList();
         say(mode === 'draft' ? '正在生成草稿，可以取消；结果不会自动保存。' : '正在等待讨论回复，可以取消。');
-        postMessage('PLOT_DISCUSS', { chatId, requestId, messages: copy(messages.slice(-100)), mode });
+        postMessage('PLOT_DISCUSS', { chatId, requestId, messages: copy(messages.slice(-100)), mode, contextLimit });
+    }
+
+    function abortPendingRequest() {
+        if (!pending) return false;
+        const canceled = pending;
+        pending = null;
+        postMessage('PLOT_CANCEL', { chatId: canceled.chatId, requestId: canceled.requestId });
+        return true;
     }
 
     function cancelRequest() {
-        if (!pending) return;
-        postMessage('PLOT_CANCEL', { chatId: pending.chatId, requestId: pending.requestId });
-        pending = null;
+        if (!abortPendingRequest()) return;
         say('已取消请求；迟到的回复会被忽略。');
         renderList();
     }
 
+    function setRestartConfirmation(open) {
+        restartConfirmation.hidden = !open;
+        restart.setAttribute('aria-expanded', String(open));
+    }
+
+    function openRestartConfirmation() {
+        if (!chatId || !available || !restartConfirmation.hidden) return;
+        setRestartConfirmation(true);
+        updateControls();
+        keepDiscussion.focus();
+    }
+
+    function closeRestartConfirmation() {
+        setRestartConfirmation(false);
+        updateControls();
+        restart.focus();
+    }
+
+    function restartDiscussion() {
+        if (restartConfirmation.hidden || !chatId || !available) return;
+        setRestartConfirmation(false);
+        abortPendingRequest();
+        messages = [];
+        composer.value = '';
+        renderContextInfo();
+        say('已清空讨论，可以重新开始。');
+        renderMessages();
+        renderList();
+        composer.focus();
+    }
+
     function handleResult(result) {
-        if (!pending || result.chatId !== chatId || result.chatId !== pending.chatId || result.requestId !== pending.requestId) return;
+        if (!pending || result?.chatId !== chatId || result.chatId !== pending.chatId || result.requestId !== pending.requestId) return;
         const mode = pending.mode;
         pending = null;
         if (result.error) {
@@ -190,6 +332,7 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
             say('未收到讨论回复；讨论仍在，可重试。', true);
         } else {
             if (typeof result.reply === 'string' && result.reply.trim()) messages.push({ role: 'assistant', content: result.reply });
+            renderContextInfo(result.contextInfo);
             if (mode === 'draft') {
                 if (editor) say('已有未完成的编辑，未覆盖草稿。请先处理当前编辑。', true);
                 else {
@@ -270,7 +413,7 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
         }));
         editorArea.append(form, error, actions);
         renderList();
-        fields.title.focus();
+        if (restartConfirmation.hidden) fields.title.focus();
     }
 
     function changeStatus(id, next) {
@@ -334,14 +477,16 @@ export function mountPlotCards(root, { normalizePlotCards, formatPlotCards, post
     function setTimeline(nextChatId, cards, nextFloor) {
         const nextId = typeof nextChatId === 'string' ? nextChatId : '';
         if (nextId !== chatId) {
-            if (pending) postMessage('PLOT_CANCEL', { chatId: pending.chatId, requestId: pending.requestId });
+            abortPendingRequest();
+            setRestartConfirmation(false);
             clearSaveTimer();
             chatId = nextId;
             saved = [];
             base = [];
             working = [];
             messages = [];
-            pending = null;
+            resetContextLimit();
+            renderContextInfo();
             savePending = false;
             sentSnapshot = null;
             conflict = false;
