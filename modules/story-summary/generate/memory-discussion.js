@@ -2,6 +2,7 @@ import { formatCharacterProfiles, PROFILE_FIELDS } from '../data/character-profi
 import { normalizeInjectionSettings } from '../data/injection-settings.js';
 import { normalizePlotMemoryOptions } from '../data/plot-context.js';
 import { formatWorldLore, LORE_CATEGORIES, LORE_FIELDS } from '../data/world-lore.js';
+import { resolveDiscussionLlmApi } from '../data/discussion-api.js';
 import {
     buildDiscussionHistory,
     buildPlotContext,
@@ -296,7 +297,7 @@ export function createMemoryDiscussionController({ getContext, getStore, getConf
             });
             const completion = (async () => generate({
                 messages: prompt.messages,
-                llmApi: config.api || {},
+                llmApi: resolveDiscussionLlmApi(config),
                 genParams: config.gen || {},
                 useStream: config.trigger?.useStream !== false,
                 signal: slot.controller.signal,
@@ -325,7 +326,7 @@ export function createMemoryDiscussionController({ getContext, getStore, getConf
         } catch (error) {
             if (isCurrent()) {
                 const code = typeof error?.message === 'string' ? error.message : '';
-                let message = '设定讨论失败，请检查总结模型配置后重试';
+                let message = '设定讨论失败，请检查讨论 API 或总结模型配置后重试';
                 if (['memory_timeout', 'memory_cancelled', '生成超时'].includes(code)) message = '设定讨论超时，请重试';
                 else if (code === 'memory_chat_streaming') message = '最新剧情回复正在生成，请等回复完成后再试';
                 else if (code === 'invalid_memory_draft') message = target === 'profiles'

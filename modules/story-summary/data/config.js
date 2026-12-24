@@ -6,6 +6,7 @@ import { EVENT_MEMORY_ROLES } from "./events.js";
 import { normalizeInjectionSettings } from './injection-settings.js';
 import { PROFILE_UPDATE_PROMPT } from './character-profiles.js';
 import { LORE_UPDATE_PROMPT } from './world-lore.js';
+import { getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig } from './discussion-api.js';
 import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, getUnpersistedSummaryTriggerFields, normalizeSummaryTriggerSettings } from '../ui/trigger-settings.js';
 
 const MODULE_ID = "summaryConfig";
@@ -455,6 +456,7 @@ function normalizeVectorConfig(rawVector = null) {
 function createDefaultSummaryPanelConfig() {
     const defaults = {
         api: { provider: "st", url: "", key: "", model: "", modelCache: [] },
+        discussionApi: normalizeDiscussionApiConfig(),
         gen: { temperature: null, top_p: null, top_k: null, presence_penalty: null, frequency_penalty: null },
         trigger: {
             ...DEFAULT_SUMMARY_TRIGGER_SETTINGS,
@@ -501,6 +503,12 @@ function assertSummaryConfigPersisted(expected, actual) {
         }
     }
 
+    const discussionFieldLabels = { provider: "渠道", url: "API URL", key: "API KEY", model: "模型名" };
+    const unpersistedDiscussion = getUnpersistedDiscussionApiFields(expected?.discussionApi, actual?.discussionApi);
+    if (unpersistedDiscussion.length) {
+        throw new Error(`保存校验失败：讨论 API ${unpersistedDiscussion.map(field => discussionFieldLabels[field]).join("、")}未写入服务器`);
+    }
+
     const triggerFieldLabels = { enabled: "开关", timing: "检查时机", interval: "触发间隔", delayFloors: "延迟楼层" };
     const unpersisted = getUnpersistedSummaryTriggerFields(expected.trigger, actual.trigger);
     if (unpersisted.length) {
@@ -532,6 +540,7 @@ function normalizeSummaryPanelConfig(rawConfig = null) {
 
     const result = {
         api: { ...defaults.api, ...(rawConfig.api || {}) },
+        discussionApi: normalizeDiscussionApiConfig(rawConfig.discussionApi),
         gen: { ...defaults.gen, ...(rawConfig.gen || {}) },
         trigger: {
             ...defaults.trigger,

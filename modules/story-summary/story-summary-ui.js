@@ -5,6 +5,7 @@ import { orderSummaryEvents, projectEditedSummaryEvents } from './data/events.js
 import { formatCharacterProfiles, normalizeProfiles } from './data/character-profiles.js';
 import { formatWorldLore, normalizeLore } from './data/world-lore.js';
 import { normalizeInjectionSettings } from './data/injection-settings.js';
+import { normalizeDiscussionApiConfig } from './data/discussion-api.js';
 import { formatPlotCards, normalizePlotCards } from './data/plot-cards.js';
 import { mountEventEditor, mountLoreEditor, mountProfileEditor, renderLorePanel, renderProfilesPanel } from './ui/memory-editors.js';
 import {
@@ -147,6 +148,10 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         openai: { url: 'https://api.openai.com', needKey: true, canFetch: true },
         google: { url: 'https://generativelanguage.googleapis.com', needKey: true, canFetch: false },
         claude: { url: 'https://api.anthropic.com', needKey: true, canFetch: false }
+    };
+    const DISCUSSION_PROVIDER_DEFAULTS = {
+        summary: { url: '', needKey: false, canFetch: false },
+        ...PROVIDER_DEFAULTS,
     };
     const VECTOR_PROVIDER_DEFAULTS = {
         siliconflow: { url: 'https://api.siliconflow.cn/v1', needKey: true, canFetch: true },
@@ -293,6 +298,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
 
     const config = {
         api: { provider: 'st', url: '', key: '', model: '', modelCache: [] },
+        discussionApi: normalizeDiscussionApiConfig(),
         gen: { temperature: null, top_p: null, top_k: null, presence_penalty: null, frequency_penalty: null },
         trigger: { ...DEFAULT_SUMMARY_TRIGGER_SETTINGS, role: 'system', useStream: true, maxPerRun: 100, wrapperHead: '', wrapperTail: '', forceInsertAtEnd: false },
         ui: { hideSummarized: true, keepVisibleCount: 6, useVectorBoundary: true },
@@ -353,10 +359,14 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     let activeRelationTooltip = null;
     let lastRecallLogText = '';
     let modelListFetchedThisIframe = false;
+    let discussionModelListFetchedThisIframe = false;
     let configSaveSeq = 0;
     let summaryModelFetchSeq = 0;
     let pendingSummaryModelFetchRequestId = '';
     let summaryModelFetchTimeoutId = null;
+    let discussionModelFetchSeq = 0;
+    let pendingDiscussionModelFetchRequestId = '';
+    let discussionModelFetchTimeoutId = null;
     let timelineHasRenderedEvents = false;
     let currentTimelineChatId = '';
     let plotCardsUi = null;
@@ -397,6 +407,11 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         return `summary-model-fetch-${Date.now()}-${summaryModelFetchSeq}`;
     }
 
+    function nextDiscussionModelFetchRequestId() {
+        discussionModelFetchSeq += 1;
+        return `discussion-model-fetch-${Date.now()}-${discussionModelFetchSeq}`;
+    }
+
     function resetSummaryModelFetchUi() {
         if (summaryModelFetchTimeoutId) {
             clearTimeout(summaryModelFetchTimeoutId);
@@ -404,6 +419,18 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         }
         $('btn-connect').disabled = false;
         $('btn-connect').textContent = '连接 / 拉取模型列表';
+    }
+
+    function resetDiscussionModelFetchUi() {
+        if (discussionModelFetchTimeoutId) {
+            clearTimeout(discussionModelFetchTimeoutId);
+            discussionModelFetchTimeoutId = null;
+        }
+        const btn = $('btn-discussion-connect');
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = '连接 / 拉取讨论模型列表';
+        }
     }
 
     function resetSettingsSaveUi() {
@@ -560,6 +587,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
                 Object.assign(config.api, p.api || {});
                 normalizeSummaryApiConfigUI(config.api);
                 config.api.modelCache = [];
+                config.discussionApi = normalizeDiscussionApiConfig(p.discussionApi);
                 Object.assign(config.gen, p.gen || {});
                 Object.assign(config.trigger, p.trigger || {}, normalizeSummaryTriggerSettings(p.trigger));
                 Object.assign(config.ui, p.ui || {});
@@ -583,6 +611,17 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
             config.api.key = currentInputKey || currentApiKey;
         }
         config.api.modelCache = [];
+        const currentDiscussionKey = String(config.discussionApi?.key || '').trim();
+        const currentDiscussionInputKey = String($('discussion-api-key')?.value || '').trim();
+        config.discussionApi = normalizeDiscussionApiConfig(cfg.discussionApi);
+        if (
+            config.discussionApi.provider !== 'summary'
+            && config.discussionApi.provider !== 'st'
+            && !String(config.discussionApi.key || '').trim()
+            && (currentDiscussionInputKey || currentDiscussionKey)
+        ) {
+            config.discussionApi.key = currentDiscussionInputKey || currentDiscussionKey;
+        }
         Object.assign(config.gen, cfg.gen || {});
         savedTriggerSettings = normalizeSummaryTriggerSettings(cfg.trigger);
         Object.assign(config.trigger, cfg.trigger || {}, savedTriggerSettings);
@@ -1221,12 +1260,37 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         if (!urlInput.value && pv.url) urlInput.value = pv.url;
     }
 
+    function updateDiscussionProviderUI(provider) {
+        const pv = DISCUSSION_PROVIDER_DEFAULTS[provider] || DISCUSSION_PROVIDER_DEFAULTS.summary;
+        const hideConnection = provider === 'summary' || provider === 'st';
+        const hasModelCache = discussionModelListFetchedThisIframe
+            && Array.isArray(config.discussionApi.modelCache)
+            && config.discussionApi.modelCache.length > 0;
+
+        $('discussion-api-url-row').classList.toggle('hidden', hideConnection);
+        $('discussion-api-key-row').classList.toggle('hidden', !pv.needKey);
+        $('discussion-api-model-manual-row').classList.toggle('hidden', hideConnection);
+        $('discussion-api-model-select-row').classList.toggle('hidden', hideConnection || !hasModelCache);
+        $('discussion-api-connect-row').classList.toggle('hidden', hideConnection || !pv.canFetch);
+        $('discussion-api-connect-status').classList.toggle('hidden', hideConnection || !pv.canFetch);
+
+        const urlInput = $('discussion-api-url');
+        if (!hideConnection && !urlInput.value && pv.url) urlInput.value = pv.url;
+    }
+
     function openSettings() {
         $('settings-save-status').textContent = '';
         $('api-provider').value = config.api.provider;
         $('api-url').value = config.api.url;
         $('api-key').value = config.api.key;
         $('api-model-text').value = config.api.model;
+        const discussionApi = normalizeDiscussionApiConfig(config.discussionApi);
+        $('discussion-api-provider').value = discussionApi.provider;
+        $('discussion-api-url').value = discussionApi.url;
+        $('discussion-api-key').value = discussionApi.key;
+        $('discussion-api-key').type = 'password';
+        if ($('discussion-api-key-toggle')) $('discussion-api-key-toggle').textContent = '显示';
+        $('discussion-api-model-text').value = discussionApi.model;
         $('gen-temp').value = config.gen.temperature ?? '';
         $('gen-top-p').value = config.gen.top_p ?? '';
         $('gen-top-k').value = config.gen.top_k ?? '';
@@ -1251,6 +1315,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         fillBuiltInSummaryPromptFields();
         $('memory-prompt-template').value = config.prompts.memoryTemplate || '';
         $('api-connect-status').textContent = '';
+        $('discussion-api-connect-status').textContent = '';
 
         syncAutoSummaryControls();
 
@@ -1260,8 +1325,15 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         } else {
             setSelectOptions($('api-model-select'), [], '请选择');
         }
+        if (Array.isArray(config.discussionApi.modelCache) && config.discussionApi.modelCache.length) {
+            setSelectOptions($('discussion-api-model-select'), config.discussionApi.modelCache, '请选择');
+            $('discussion-api-model-select').value = config.discussionApi.modelCache.includes(discussionApi.model) ? discussionApi.model : '';
+        } else {
+            setSelectOptions($('discussion-api-model-select'), [], '请选择');
+        }
 
         updateProviderUI(config.api.provider);
+        updateDiscussionProviderUI(discussionApi.provider);
         if (config.vector) loadVectorConfig(config.vector);
         renderFilterRules(Array.isArray(config.textFilterRules) ? config.textFilterRules : DEFAULT_FILTER_RULES);
         settingsOpenedWithServerConfig = panelConfigLoadedFromServer;
@@ -1305,6 +1377,14 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         config.api.key = $('api-key').value;
         config.api.model = provider === 'st' ? '' : $('api-model-text').value.trim();
         config.api.modelCache = [];
+
+        const discussionProvider = $('discussion-api-provider').value;
+        config.discussionApi = normalizeDiscussionApiConfig({
+            provider: discussionProvider,
+            url: $('discussion-api-url').value,
+            key: $('discussion-api-key').value,
+            model: $('discussion-api-model-text').value,
+        });
 
         config.gen.temperature = pn('gen-temp');
         config.gen.top_p = pn('gen-top-p');
@@ -1413,6 +1493,48 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
             if (pendingSummaryModelFetchRequestId !== requestId) return;
             pendingSummaryModelFetchRequestId = '';
             resetSummaryModelFetchUi();
+            setStatusText(statusEl, '拉取失败：请求超时（>5s）', 'error');
+        }, 5000);
+
+        postMsg('FETCH_SUMMARY_MODELS', {
+            requestId,
+            provider,
+            url: baseUrl,
+            apiKey,
+            timeoutMs: 5000,
+        });
+    }
+
+    async function fetchDiscussionModels() {
+        const btn = $('btn-discussion-connect');
+        const statusEl = $('discussion-api-connect-status');
+        const provider = $('discussion-api-provider').value;
+
+        if (!DISCUSSION_PROVIDER_DEFAULTS[provider]?.canFetch) {
+            statusEl.textContent = '当前渠道不支持自动拉取模型';
+            return;
+        }
+
+        const baseUrl = $('discussion-api-url').value.trim();
+        const apiKey = $('discussion-api-key').value.trim();
+
+        if (!apiKey) {
+            statusEl.textContent = '请先填写讨论 API KEY';
+            return;
+        }
+
+        const requestId = nextDiscussionModelFetchRequestId();
+        pendingDiscussionModelFetchRequestId = requestId;
+        btn.disabled = true;
+        btn.textContent = '连接中...';
+        statusEl.textContent = '连接中...';
+        if (discussionModelFetchTimeoutId) {
+            clearTimeout(discussionModelFetchTimeoutId);
+        }
+        discussionModelFetchTimeoutId = setTimeout(() => {
+            if (pendingDiscussionModelFetchRequestId !== requestId) return;
+            pendingDiscussionModelFetchRequestId = '';
+            resetDiscussionModelFetchUi();
             setStatusText(statusEl, '拉取失败：请求超时（>5s）', 'error');
         }, 5000);
 
@@ -2533,33 +2655,60 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
             }
 
             case 'SUMMARY_MODELS': {
-                if (!d.requestId || d.requestId !== pendingSummaryModelFetchRequestId) break;
-                pendingSummaryModelFetchRequestId = '';
-                resetSummaryModelFetchUi();
-
+                if (!d.requestId) break;
                 const models = Array.isArray(d.models) ? [...new Set(d.models.filter(Boolean))] : [];
-                config.api.modelCache = models;
-                modelListFetchedThisIframe = models.length > 0;
-                setSelectOptions($('api-model-select'), config.api.modelCache, '请选择');
-                $('api-model-select-row').classList.toggle('hidden', !models.length);
+                if (d.requestId === pendingSummaryModelFetchRequestId) {
+                    pendingSummaryModelFetchRequestId = '';
+                    resetSummaryModelFetchUi();
 
-                if (!config.api.model && models.length) {
-                    config.api.model = models[0];
-                    $('api-model-text').value = models[0];
-                    $('api-model-select').value = models[0];
-                } else if (config.api.model) {
-                    $('api-model-select').value = config.api.model;
+                    config.api.modelCache = models;
+                    modelListFetchedThisIframe = models.length > 0;
+                    setSelectOptions($('api-model-select'), config.api.modelCache, '请选择');
+                    $('api-model-select-row').classList.toggle('hidden', !models.length);
+
+                    if (!config.api.model && models.length) {
+                        config.api.model = models[0];
+                        $('api-model-text').value = models[0];
+                        $('api-model-select').value = models[0];
+                    } else if (config.api.model) {
+                        $('api-model-select').value = config.api.model;
+                    }
+
+                    setStatusText($('api-connect-status'), `拉取成功：${models.length} 个模型`, 'success');
+                } else if (d.requestId === pendingDiscussionModelFetchRequestId) {
+                    pendingDiscussionModelFetchRequestId = '';
+                    resetDiscussionModelFetchUi();
+
+                    config.discussionApi.modelCache = models;
+                    discussionModelListFetchedThisIframe = models.length > 0;
+                    setSelectOptions($('discussion-api-model-select'), config.discussionApi.modelCache, '请选择');
+                    $('discussion-api-model-select-row').classList.toggle('hidden', !models.length);
+
+                    const currentModel = $('discussion-api-model-text').value.trim();
+                    if (!currentModel && models.length) {
+                        config.discussionApi.model = models[0];
+                        $('discussion-api-model-text').value = models[0];
+                        $('discussion-api-model-select').value = models[0];
+                    } else if (currentModel) {
+                        $('discussion-api-model-select').value = models.includes(currentModel) ? currentModel : '';
+                    }
+
+                    setStatusText($('discussion-api-connect-status'), `拉取成功：${models.length} 个模型`, 'success');
                 }
-
-                setStatusText($('api-connect-status'), `拉取成功：${models.length} 个模型`, 'success');
                 break;
             }
 
             case 'SUMMARY_MODELS_ERROR':
-                if (!d.requestId || d.requestId !== pendingSummaryModelFetchRequestId) break;
-                pendingSummaryModelFetchRequestId = '';
-                resetSummaryModelFetchUi();
-                setStatusText($('api-connect-status'), '拉取失败：' + (d.message || '请检查 URL 和 KEY'), 'error');
+                if (!d.requestId) break;
+                if (d.requestId === pendingSummaryModelFetchRequestId) {
+                    pendingSummaryModelFetchRequestId = '';
+                    resetSummaryModelFetchUi();
+                    setStatusText($('api-connect-status'), '拉取失败：' + (d.message || '请检查 URL 和 KEY'), 'error');
+                } else if (d.requestId === pendingDiscussionModelFetchRequestId) {
+                    pendingDiscussionModelFetchRequestId = '';
+                    resetDiscussionModelFetchUi();
+                    setStatusText($('discussion-api-connect-status'), '拉取失败：' + (d.message || '请检查 URL 和 KEY'), 'error');
+                }
                 break;
 
             case 'VECTOR_CONFIG':
@@ -2781,6 +2930,32 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
             if (value) {
                 $('api-model-text').value = value;
                 config.api.model = value;
+            }
+        };
+
+        $('discussion-api-provider').onchange = e => {
+            const pv = DISCUSSION_PROVIDER_DEFAULTS[e.target.value] || DISCUSSION_PROVIDER_DEFAULTS.summary;
+            $('discussion-api-url').value = '';
+            discussionModelListFetchedThisIframe = false;
+            config.discussionApi.modelCache = [];
+            setSelectOptions($('discussion-api-model-select'), [], '请选择');
+            $('discussion-api-connect-status').textContent = '';
+            updateDiscussionProviderUI(e.target.value);
+        };
+        $('discussion-api-key-toggle').onclick = () => {
+            const input = $('discussion-api-key');
+            const toggleBtn = $('discussion-api-key-toggle');
+            const showing = input.type === 'text';
+            input.type = showing ? 'password' : 'text';
+            toggleBtn.textContent = showing ? '显示' : '隐藏';
+        };
+        $('btn-discussion-connect').onclick = fetchDiscussionModels;
+        $('discussion-api-model-text').oninput = e => { config.discussionApi.model = e.target.value.trim(); };
+        $('discussion-api-model-select').onchange = e => {
+            const value = e.target.value || '';
+            if (value) {
+                $('discussion-api-model-text').value = value;
+                config.discussionApi.model = value;
             }
         };
         $('btn-reset-memory-prompt-template').onclick = () => {

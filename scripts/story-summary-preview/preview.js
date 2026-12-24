@@ -90,6 +90,14 @@ window.addEventListener('message', event => {
         config = data.config;
         send('PANEL_CONFIG_SAVE_RESULT', { requestId: data.requestId, success: true, config });
         status.textContent = '测试配置已保存到本页内存；没有修改任何酒馆设置。';
+    } else if (data.type === 'FETCH_SUMMARY_MODELS') {
+        const models = data.provider === 'openai'
+            ? ['gpt-5-mini-fixture', 'gemini-2.5-pro-fixture', 'claude-sonnet-fixture']
+            : [];
+        setTimeout(() => {
+            send('SUMMARY_MODELS', { requestId: data.requestId || '', models });
+        }, 120);
+        status.textContent = '已返回本地模拟模型列表，没有发起真实网络请求。';
     } else if (data.type === 'UPDATE_SECTION') {
         if (data.chatId && data.chatId !== summary.chatId) return;
         if (data.section === 'profiles') summary.profiles = stampEditedProfiles(summary.profiles, data.data, 37);

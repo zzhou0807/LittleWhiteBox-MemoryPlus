@@ -6,6 +6,7 @@ import { parse } from 'acorn';
 import { PROFILE_UPDATE_PROMPT } from '../data/character-profiles.js';
 import { EVENT_MEMORY_ROLES } from '../data/events.js';
 import { normalizeInjectionSettings } from '../data/injection-settings.js';
+import { getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig } from '../data/discussion-api.js';
 import { LORE_UPDATE_PROMPT } from '../data/world-lore.js';
 import {
     DEFAULT_SUMMARY_TRIGGER_SETTINGS,
@@ -28,6 +29,7 @@ function setupConfigReadback(readback) {
         `${configModuleBody}\n({ getSummaryPanelConfig, saveSummaryPanelConfigVerified })`,
         {
             structuredClone, PROFILE_UPDATE_PROMPT, EVENT_MEMORY_ROLES, LORE_UPDATE_PROMPT, normalizeInjectionSettings,
+            getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig,
             DEFAULT_SUMMARY_TRIGGER_SETTINGS, getUnpersistedSummaryTriggerFields, normalizeSummaryTriggerSettings,
             localStorage: {
                 getItem: () => cached,
