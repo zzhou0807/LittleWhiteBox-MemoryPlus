@@ -1,3 +1,35 @@
+.api-password-control {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.settings-field .api-password-input {
+    min-width: 0;
+}
+
+.api-password-control > .api-password-input { flex: 1 1 0; }
+
+.api-password-control > .api-password-toggle {
+    flex: 0 0 auto;
+    width: auto;
+    min-width: 64px;
+}
+
+@media (max-width: 768px) {
+    .api-password-control { flex-direction: column; align-items: stretch; }
+
+    .settings-field input.api-password-input:is([type="password"], [type="text"]) {
+        flex: none;
+        width: 100%;
+        min-height: 44px;
+        font-size: 16px;
+    }
+
+    .api-password-control > .api-password-toggle { align-self: flex-start; min-height: 44px; }
+}
+
 .memory-toolbar {
     display: flex;
     align-items: center;

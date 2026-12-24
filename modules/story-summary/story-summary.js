@@ -53,6 +53,7 @@ import {
     loadConfigFromServer,
     readSummaryPanelConfigFromServer,
 } from "./data/config.js";
+import { hasExplicitDiscussionApiProvider, safePanelConfigSaveError } from "./data/panel-config-receipt.js";
 import {
     getChatStorySummaryEnabled,
     resolveStorySummaryEnabled,
@@ -191,7 +192,7 @@ import { invalidateLexicalIndex, warmupIndex, removeDocumentsByFloor, addEventDo
 
 const MODULE_ID = "storySummary";
 const messageButtonOwnership = createMessageButtonOwnership();
-const iframePath = `${extensionFolderPath}/modules/story-summary/story-summary.html`;
+const iframePath = `${extensionFolderPath}/modules/story-summary/story-summary.html?v=memory.12`;
 const VALID_SECTIONS = ["keywords", "events", "characters", "arcs", "facts", "profiles", "lore", "plotCards"];
 const MESSAGE_EVENT = "message";
 const SUMMARY_MODEL_FETCH_PROVIDERS = new Set(["openai"]);
@@ -394,6 +395,9 @@ function getCurrentRecallRuntimeStat(chatId, statsList = getRecallRuntimeStats()
 
 let overlayCreated = false;
 let frameReady = false;
+let panelConfigLoadSeq = 0;
+let panelConfigSaveSeq = 0;
+let panelConfigSaveInFlight = null;
 let currentMesId = null;
 let pendingFrameMessages = [];
 let lastRecallLogText = "";
@@ -2160,29 +2164,52 @@ function initButtonForLatestMessage() {
 // 面板数据发送
 // ═══════════════════════════════════════════════════════════════════════════
 
-async function sendSavedConfigToFrame() {
+async function sendSavedConfigToFrame(iframe, requestId) {
+    const loadSeq = ++panelConfigLoadSeq;
+    const saveSeq = panelConfigSaveSeq;
+    const isCurrent = () => loadSeq === panelConfigLoadSeq
+        && saveSeq === panelConfigSaveSeq
+        && document.getElementById("xiaobaix-story-summary-iframe") === iframe;
     try {
-        const loadedConfig = await readSummaryPanelConfigFromServer();
-        const previousVectorConfig = getVectorConfig();
-        const vectorChanged = JSON.stringify(previousVectorConfig || {})
-            !== JSON.stringify(loadedConfig?.vector || {});
-        const transition = vectorChanged
-            ? await changeVectorConfig(
-                'server-reload',
-                () => applySummaryPanelConfigSnapshot(loadedConfig),
-            )
-            : null;
-        const savedConfig = transition?.result
-            || (vectorChanged ? getSummaryPanelConfig() : applySummaryPanelConfigSnapshot(loadedConfig));
+        let savedConfig;
+        if (panelConfigSaveInFlight) {
+            await panelConfigSaveInFlight.catch(() => {});
+            savedConfig = getSummaryPanelConfig();
+        } else {
+            const loadedConfig = await readSummaryPanelConfigFromServer();
+            if (!isCurrent()) return;
+            const vectorChanged = JSON.stringify(getVectorConfig() || {}) !== JSON.stringify(loadedConfig?.vector || {});
+            const applyLoadedConfig = () => isCurrent() ? applySummaryPanelConfigSnapshot(loadedConfig) : null;
+            savedConfig = vectorChanged
+                ? (await changeVectorConfig('server-reload', applyLoadedConfig))?.result
+                : applyLoadedConfig();
+        }
+        if (!isCurrent()) return;
         autoSummary.resume();
         postToFrame({
             type: "LOAD_PANEL_CONFIG",
-            config: savedConfig,
+            requestId: requestId || "",
+            config: savedConfig || getSummaryPanelConfig(),
             builtInSummaryPrompts: BUILTIN_SUMMARY_PROMPTS,
         });
-    } catch (e) {
-        xbLog.warn(MODULE_ID, "加载面板配置失败", e);
+    } catch {
+        xbLog.warn(MODULE_ID, "加载面板配置失败");
     }
+}
+
+async function persistFramePanelConfig(config) {
+    if (!hasExplicitDiscussionApiProvider(config?.discussionApi)
+        || !hasExplicitDiscussionApiProvider(getSummaryPanelConfig().discussionApi)) {
+        throw new Error('宿主配置版本不一致，未保存设置');
+    }
+    const previousVectorConfig = getVectorConfig();
+    const vectorChanged = config.vector && JSON.stringify(previousVectorConfig || {}) !== JSON.stringify(config.vector);
+    if (!vectorChanged) {
+        return { previousVectorConfig, result: await saveSummaryPanelConfigVerified(config) };
+    }
+    const transition = await changeVectorConfig('panel-save', () => saveSummaryPanelConfigVerified(config));
+    if (!transition?.result) throw new Error('配置切换已取消，未保存设置');
+    return transition;
 }
 
 function getHideUiSettings() {
@@ -3244,7 +3271,7 @@ async function handleFrameMessage(event) {
             frameReady = true;
             flushPendingFrameMessages();
             notifySummaryState();
-            sendSavedConfigToFrame();
+            sendSavedConfigToFrame(iframe, data.requestId);
             sendVectorConfigToFrame();
             sendVectorStatsToFrame();
             sendAnchorStatsToFrame();
@@ -3769,66 +3796,59 @@ async function handleFrameMessage(event) {
             break;
         }
 
-        case "SAVE_PANEL_CONFIG":
-            if (data.config) {
-                try {
-                    const vectorChanged = Boolean(
-                        data.config.vector
-                        && JSON.stringify(getVectorConfig() || {}) !== JSON.stringify(data.config.vector || {})
-                    );
-                    let previousVectorConfig = getVectorConfig();
-                    let savedConfig;
-                    if (vectorChanged) {
-                        const transition = await changeVectorConfig(
-                            'panel-save',
-                            () => saveSummaryPanelConfigVerified(data.config),
-                        );
-                        previousVectorConfig = transition?.previousVectorConfig || previousVectorConfig;
-                        savedConfig = transition?.result || getSummaryPanelConfig();
-                    } else {
-                        savedConfig = await saveSummaryPanelConfigVerified(data.config);
-                    }
-                    autoSummary.resume();
-                    const nextVectorConfig = savedConfig?.vector || {};
-                    cancelRecallAndClearPrompt('summary-config-saved');
-                    const vectorEnabledChanged = !!previousVectorConfig?.enabled !== !!nextVectorConfig?.enabled;
-                    const vectorFingerprintChanged = !!previousVectorConfig?.enabled
-                        && !!nextVectorConfig?.enabled
-                        && getEngineFingerprint(previousVectorConfig) !== getEngineFingerprint(nextVectorConfig);
-                    if (!vectorEnabledChanged && !vectorFingerprintChanged) {
-                        logRecallRuntimeCheckpoint("savePanelConfig:warm-runtime", `chat=${getContext().chatId || "-"} invalidated=0`);
-                        warmupActiveVectorCache();
-                    }
-                    postToFrame({
-                        type: "PANEL_CONFIG_SAVE_RESULT",
-                        success: true,
-                        requestId: data.requestId || "",
-                        config: savedConfig,
-                    });
-                    sendVectorConfigToFrame();
-                    const hideUi = getHideUiSettings();
-                    if (hideUi.hideSummarized && hideUi.useVectorBoundary && vectorEnabledChanged) {
-                        await applyHideState({ reset: !!previousVectorConfig?.enabled });
-                    }
-                    {
-                        const { chat } = getContext();
-                        const store = getSummaryStore();
-                        await sendFrameBaseData(store, Array.isArray(chat) ? chat.length : 0);
-                    }
-                } catch (e) {
-                    xbLog.error(MODULE_ID, "保存面板配置失败", e);
-                    postToFrame({
-                        type: "PANEL_CONFIG_SAVE_RESULT",
-                        success: false,
-                        requestId: data.requestId || "",
-                        error: e?.message || "保存失败",
-                    });
+        case "SAVE_PANEL_CONFIG": {
+            const reply = payload => {
+                if (document.getElementById("xiaobaix-story-summary-iframe") !== iframe) return;
+                postToFrame({ type: "PANEL_CONFIG_SAVE_RESULT", requestId: data.requestId || "", ...payload });
+            };
+            if (panelConfigSaveInFlight) {
+                reply({ success: false, error: '上一次保存仍在处理中' });
+                break;
+            }
+            panelConfigSaveSeq++;
+            panelConfigSaveInFlight = persistFramePanelConfig(data.config).finally(() => { panelConfigSaveInFlight = null; });
+            let saved;
+            try {
+                saved = await panelConfigSaveInFlight;
+                if (!hasExplicitDiscussionApiProvider(saved?.result?.discussionApi)) {
+                    throw new Error('宿主配置版本不一致，未保存设置');
                 }
+            } catch (e) {
+                const error = safePanelConfigSaveError(e?.message) || '保存失败';
+                xbLog.error(MODULE_ID, "保存面板配置失败", error);
+                reply({ success: false, error });
+                break;
+            }
+            const { previousVectorConfig, result: savedConfig } = saved;
+            reply({ success: true, config: savedConfig });
+            try {
+                autoSummary.resume();
+                const nextVectorConfig = savedConfig?.vector || {};
+                cancelRecallAndClearPrompt('summary-config-saved');
+                const vectorEnabledChanged = !!previousVectorConfig?.enabled !== !!nextVectorConfig?.enabled;
+                const vectorFingerprintChanged = !!previousVectorConfig?.enabled
+                    && !!nextVectorConfig?.enabled
+                    && getEngineFingerprint(previousVectorConfig) !== getEngineFingerprint(nextVectorConfig);
+                if (!vectorEnabledChanged && !vectorFingerprintChanged) {
+                    logRecallRuntimeCheckpoint("savePanelConfig:warm-runtime", `chat=${getContext().chatId || "-"} invalidated=0`);
+                    warmupActiveVectorCache();
+                }
+                sendVectorConfigToFrame();
+                const hideUi = getHideUiSettings();
+                if (hideUi.hideSummarized && hideUi.useVectorBoundary && vectorEnabledChanged) {
+                    await applyHideState({ reset: !!previousVectorConfig?.enabled });
+                }
+                const { chat } = getContext();
+                const store = getSummaryStore();
+                await sendFrameBaseData(store, Array.isArray(chat) ? chat.length : 0);
+            } catch {
+                xbLog.warn(MODULE_ID, "已保存面板配置，但刷新面板数据失败");
             }
             break;
+        }
 
         case "REQUEST_PANEL_CONFIG":
-            sendSavedConfigToFrame();
+            sendSavedConfigToFrame(iframe, data.requestId);
             break;
     }
 }

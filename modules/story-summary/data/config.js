@@ -7,12 +7,16 @@ import { normalizeInjectionSettings } from './injection-settings.js';
 import { PROFILE_UPDATE_PROMPT } from './character-profiles.js';
 import { LORE_UPDATE_PROMPT } from './world-lore.js';
 import { getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig } from './discussion-api.js';
+import { hasExplicitDiscussionApiProvider } from './panel-config-receipt.js';
 import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, getUnpersistedSummaryTriggerFields, normalizeSummaryTriggerSettings } from '../ui/trigger-settings.js';
 
 const MODULE_ID = "summaryConfig";
 const SUMMARY_CONFIG_KEY = "storySummaryPanelConfig";
 const SUMMARY_CONFIG_LOCAL_STORAGE_KEY = "summary_panel_config";
 let summaryPanelConfigCache = null;
+let summaryPanelConfigWriteRevision = 0;
+let summaryPanelConfigSaveInProgress = false;
+const summaryPanelConfigReadRevisions = new WeakMap();
 
 const DEFAULT_FILTER_RULES = [
     { start: "<think>", end: "</think>" },
@@ -504,7 +508,9 @@ function assertSummaryConfigPersisted(expected, actual) {
     }
 
     const discussionFieldLabels = { provider: "渠道", url: "API URL", key: "API KEY", model: "模型名" };
-    const unpersistedDiscussion = getUnpersistedDiscussionApiFields(expected?.discussionApi, actual?.discussionApi);
+    const unpersistedDiscussion = hasExplicitDiscussionApiProvider(actual.discussionApi)
+        ? getUnpersistedDiscussionApiFields(expected.discussionApi, actual.discussionApi)
+        : ['provider'];
     if (unpersistedDiscussion.length) {
         throw new Error(`保存校验失败：讨论 API ${unpersistedDiscussion.map(field => discussionFieldLabels[field]).join("、")}未写入服务器`);
     }
@@ -602,6 +608,7 @@ export function getSummaryPanelConfig() {
 
 export function saveSummaryPanelConfig(config) {
     try {
+        summaryPanelConfigWriteRevision++;
         const normalized = setSummaryPanelConfigCache(config);
         CommonSettingStorage.set(SUMMARY_CONFIG_KEY, normalized).catch((e) => {
             xbLog.error(MODULE_ID, "保存面板配置失败", e);
@@ -627,6 +634,7 @@ export function getTextFilterRules() {
 
 export function saveVectorConfig(vectorCfg) {
     try {
+        summaryPanelConfigWriteRevision++;
         const parsed = ensureSummaryPanelConfigCache();
         parsed.vector = normalizeVectorConfig(vectorCfg || null);
         setSummaryPanelConfigCache(parsed);
@@ -642,37 +650,48 @@ export function saveVectorConfig(vectorCfg) {
 
 export async function saveSummaryPanelConfigVerified(config) {
     const normalized = normalizeSummaryPanelConfig(config);
-    await CommonSettingStorage.setAndSave(SUMMARY_CONFIG_KEY, normalized, { silent: false });
-    CommonSettingStorage.clearCache();
-    let savedConfig;
+    summaryPanelConfigWriteRevision++;
+    summaryPanelConfigSaveInProgress = true;
     try {
-        savedConfig = await CommonSettingStorage.getStrict(SUMMARY_CONFIG_KEY, null);
-    } catch {
-        throw new Error("保存后读取配置失败，请重试");
+        await CommonSettingStorage.setAndSave(SUMMARY_CONFIG_KEY, normalized, { silent: false });
+        CommonSettingStorage.clearCache();
+        let savedConfig;
+        try {
+            savedConfig = await CommonSettingStorage.getStrict(SUMMARY_CONFIG_KEY, null);
+        } catch {
+            throw new Error("保存后读取配置失败，请重试");
+        }
+        assertSummaryConfigPersisted(normalized, savedConfig);
+        return cloneConfig(setSummaryPanelConfigCache(savedConfig));
+    } finally {
+        summaryPanelConfigSaveInProgress = false;
     }
-    assertSummaryConfigPersisted(normalized, savedConfig);
-    return cloneConfig(setSummaryPanelConfigCache(savedConfig));
 }
 
 export async function readSummaryPanelConfigFromServer() {
-    try {
-        const savedConfig = await CommonSettingStorage.get(SUMMARY_CONFIG_KEY, null);
-        if (savedConfig) {
-            return cloneConfig(normalizeSummaryPanelConfig(savedConfig));
+    const writeRevision = summaryPanelConfigSaveInProgress ? null : summaryPanelConfigWriteRevision;
+    let savedConfig;
+    if (writeRevision !== null) {
+        try {
+            savedConfig = await CommonSettingStorage.get(SUMMARY_CONFIG_KEY, null);
+        } catch {
+            xbLog.warn(MODULE_ID, "加载面板配置失败");
         }
-    } catch (e) {
-        xbLog.warn(MODULE_ID, "加载面板配置失败", e);
     }
-    return getSummaryPanelConfig();
+    const snapshot = savedConfig ? cloneConfig(normalizeSummaryPanelConfig(savedConfig)) : getSummaryPanelConfig();
+    summaryPanelConfigReadRevisions.set(snapshot, writeRevision);
+    return snapshot;
 }
 
-export function applySummaryPanelConfigSnapshot(config) {
-    return cloneConfig(setSummaryPanelConfigCache(config));
+export function applySummaryPanelConfigSnapshot(snapshot) {
+    const revision = summaryPanelConfigReadRevisions.get(snapshot);
+    if (summaryPanelConfigSaveInProgress || (revision !== undefined && revision !== summaryPanelConfigWriteRevision)) return null;
+    return cloneConfig(setSummaryPanelConfigCache(snapshot));
 }
 
 export async function loadConfigFromServer() {
     const loaded = await readSummaryPanelConfigFromServer();
     const applied = applySummaryPanelConfigSnapshot(loaded);
-    xbLog.info(MODULE_ID, "已从服务端加载面板配置");
-    return applied;
+    if (applied) xbLog.info(MODULE_ID, "已从服务端加载面板配置");
+    return applied || getSummaryPanelConfig();
 }

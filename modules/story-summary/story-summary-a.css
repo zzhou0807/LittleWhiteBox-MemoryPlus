@@ -2899,19 +2899,6 @@ h1 {
         flex-wrap: wrap;
     }
 
-    #l0-api-key-row .settings-field > div,
-    #embedding-api-key-row .settings-field > div,
-    #rerank-api-key-row .settings-field > div {
-        flex-direction: column;
-        align-items: stretch !important;
-    }
-
-    #l0-api-key-row button,
-    #embedding-api-key-row button,
-    #rerank-api-key-row button {
-        width: 100%;
-        min-width: 0 !important;
-    }
 
     .fullscreen .modal-box {
         width: 100%;

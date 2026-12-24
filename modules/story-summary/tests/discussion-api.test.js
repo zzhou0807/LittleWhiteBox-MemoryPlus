@@ -110,11 +110,28 @@ test('plot and memory discussion controllers route requests through discussionAp
     assert.equal(posted.length, 2);
     assert.equal(posted[0].error, undefined);
     assert.equal(posted[1].error, undefined);
+
+    for (const provider of ['st', 'summary']) {
+        config.discussionApi = { provider };
+        await plotController.discuss({ chatId: 'chat-1', requestId: `plot-${provider}`, mode: 'chat',
+            messages: [{ role: 'user', content: '讨论剧情节点' }] });
+        for (const target of ['profiles', 'lore']) {
+            await memoryController.discuss({ chatId: 'chat-1', requestId: `${target}-${provider}`, target, mode: 'chat',
+                messages: [{ role: 'user', content: '讨论设定' }] });
+        }
+        for (const api of receivedApis.slice(-3)) {
+            assert.equal(api.provider, provider === 'st' ? 'st' : 'openai');
+            assert.equal(api.model, provider === 'st' ? '' : 'summary-model');
+        }
+    }
+    assert.equal(receivedApis.length, 8);
 });
 
-test('settings modal supports editing, fetching models for, and saving discussionApi independently from summary api', async () => {
-    const page = new URL('../story-summary.html', import.meta.url);
-    const { document } = parseHTML(await readFile(page, 'utf8'));
+const html = await readFile(new URL('../story-summary.html', import.meta.url), 'utf8');
+let iframeFixtureSeq = 0;
+
+async function withIframeFixture(run) {
+    const { document } = parseHTML(html);
     const byId = id => document.getElementById(id);
     const createRange = document.createRange.bind(document);
     document.createRange = () => {
@@ -135,6 +152,8 @@ test('settings modal supports editing, fetching models for, and saving discussio
     const origin = 'http://fixture.invalid';
     const parent = { postMessage: message => sent.push(structuredClone(message)) };
     const windowObj = { parent, location: { origin } };
+    const timers = new Map();
+    let timerSeq = 0;
     const bindings = {
         document,
         window: windowObj,
@@ -142,6 +161,8 @@ test('settings modal supports editing, fetching models for, and saving discussio
             getItem: key => local.get(key) ?? null,
             setItem: (key, value) => local.set(key, value),
         },
+        setTimeout: (callback, delay) => { timers.set(++timerSeq, { callback, delay }); return timerSeq; },
+        clearTimeout: id => timers.delete(id),
     };
     const previousBindings = Object.fromEntries(Object.keys(bindings).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
     const fromHost = (type, payload = {}) => windowObj.onmessage({ origin, source: parent, data: { source: 'LittleWhiteBox', type, ...payload } });
@@ -150,7 +171,23 @@ test('settings modal supports editing, fetching models for, and saving discussio
     }
 
     try {
-        await import(`../story-summary-ui.js?discussion-api=${Date.now()}`);
+        await import(`../story-summary-ui.js?discussion-api=${++iframeFixtureSeq}`);
+        await run({ byId, fromHost, sent, local, expireSave: () => {
+            const entry = [...timers].find(([, timer]) => timer.delay === 5000);
+            assert.ok(entry);
+            timers.delete(entry[0]);
+            entry[1].callback();
+        } });
+    } finally {
+        for (const [key, descriptor] of Object.entries(previousBindings)) {
+            if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+            else Reflect.deleteProperty(globalThis, key);
+        }
+    }
+}
+
+test('settings modal supports editing, fetching models for, and saving discussionApi independently from summary api', async () => {
+    await withIframeFixture(async ({ byId, fromHost, sent }) => {
         fromHost('LOAD_PANEL_CONFIG', {
             config: {
                 api: { provider: 'openai', url: 'https://summary.invalid', key: 'sk-summary', model: 'summary-fast' },
@@ -207,10 +244,103 @@ test('settings modal supports editing, fetching models for, and saving discussio
             config: saveRequest.config,
         });
         assert.equal(await savePromise, true);
-    } finally {
-        for (const [key, descriptor] of Object.entries(previousBindings)) {
-            if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-            else Reflect.deleteProperty(globalThis, key);
-        }
+    });
+});
+
+test('legacy initial load defaults to summary; missing, mismatched and timed out saves never become confirmed', async () => {
+    await withIframeFixture(async ({ byId, fromHost, sent, local, expireSave }) => {
+        const provider = byId('discussion-api-provider');
+        const status = byId('settings-save-status');
+        const choose = value => { provider.value = value; provider.onchange({ target: provider }); };
+        const reopen = () => { byId('settings-close').onclick(); byId('btn-settings').onclick(); };
+        const save = () => {
+            const done = byId('settings-save').onclick();
+            const request = sent.at(-1);
+            assert.equal(request.type, 'SAVE_PANEL_CONFIG');
+            return { done, request };
+        };
+        const receipt = ({ request }, config = request.config) => fromHost('PANEL_CONFIG_SAVE_RESULT', {
+            requestId: request.requestId, success: true, config,
+        });
+
+        const api = { provider: 'openai', url: 'https://summary.invalid', model: 'summary-fast' };
+        fromHost('LOAD_PANEL_CONFIG', { requestId: 'unknown-load', config: { discussionApi: { provider: 'st' } } });
+        fromHost('LOAD_PANEL_CONFIG', { config: { api } });
+        byId('btn-settings').onclick();
+        assert.equal(provider.value, 'summary');
+
+        choose('st');
+        const missing = save();
+        const legacy = { ...missing.request.config };
+        delete legacy.discussionApi;
+        receipt(missing, legacy);
+        assert.equal(await missing.done, false);
+        assert.match(status.textContent, /回执不完整.*刷新整个酒馆页面后重试/);
+        reopen();
+        assert.equal(provider.value, 'summary');
+
+        choose('st');
+        const st = save();
+        receipt({ request: { ...st.request, requestId: 'unknown-save' } });
+        assert.equal(byId('settings-save').disabled, true);
+        reopen();
+        assert.equal(provider.value, 'summary');
+        receipt(st);
+        assert.equal(await st.done, true);
+        assert.equal(provider.value, 'st');
+        assert.equal(byId('api-provider').value, 'openai');
+        assert.equal(byId('api-model-text').value, 'summary-fast');
+
+        choose('summary');
+        const timed = save();
+        expireSave();
+        assert.equal(await timed.done, false);
+        assert.match(status.textContent, /超时.*刷新整个酒馆页面后重试/);
+        const mismatch = save();
+        receipt(mismatch, { ...mismatch.request.config, discussionApi: { provider: 'st' } });
+        assert.equal(await mismatch.done, false);
+        receipt(timed);
+        fromHost('LOAD_PANEL_CONFIG', { config: { ...legacy, discussionApi: { provider: 'summary' } } });
+        reopen();
+        assert.equal(provider.value, 'st');
+
+        choose('summary');
+        const summary = save();
+        receipt(summary, legacy);
+        assert.equal(await summary.done, false);
+        reopen();
+        assert.equal(provider.value, 'st');
+
+        choose('summary');
+        const reset = save();
+        receipt(reset);
+        assert.equal(await reset.done, true);
+        receipt(st);
+        reopen();
+        assert.equal(provider.value, 'summary');
+        assert.equal(local.has('summary_panel_config'), false);
+    });
+});
+
+test('both themes share a stacked mobile password control without inline or global button overrides', async () => {
+    const { document } = parseHTML(html);
+    const link = document.querySelector('link[href^="memory-enhancements.css"]');
+    assert.equal(link.getAttribute('href'), 'memory-enhancements.css?v=memory.12');
+    const css = await readFile(new URL(link.getAttribute('href'), new URL('../story-summary.html', import.meta.url)), 'utf8');
+    for (const prefix of ['discussion-api', 'l0-api', 'embedding-api', 'rerank-api']) {
+        const input = document.getElementById(`${prefix}-key`);
+        const toggle = document.getElementById(`${prefix}-key-toggle`);
+        assert.equal(input.type, 'password');
+        assert.ok(input.classList.contains('api-password-input'));
+        assert.ok(input.parentElement.classList.contains('api-password-control'));
+        assert.equal(toggle.parentElement, input.parentElement);
+        assert.ok(toggle.classList.contains('api-password-toggle'));
+        assert.equal(input.hasAttribute('style') || toggle.hasAttribute('style'), false);
     }
+    assert.ok(document.getElementById('api-key').classList.contains('api-password-input'));
+    assert.match(css, /\.api-password-control\s*\{[^}]*min-width:\s*0/);
+    assert.match(css, /\.api-password-control\s*>\s*\.api-password-toggle\s*\{[^}]*width:\s*auto/);
+    assert.match(css, /@media \(max-width: 768px\)\s*\{\s*\.api-password-control\s*\{[^}]*flex-direction:\s*column/);
+    assert.match(css, /\.api-password-input:is\([^}]*min-height:\s*44px;[^}]*font-size:\s*16px/);
+    assert.doesNotMatch(css, /(?:^|\n)\s*\.btn-sm\s*\{/);
 });

@@ -6,7 +6,8 @@ import { parse } from 'acorn';
 import { PROFILE_UPDATE_PROMPT } from '../data/character-profiles.js';
 import { EVENT_MEMORY_ROLES } from '../data/events.js';
 import { normalizeInjectionSettings } from '../data/injection-settings.js';
-import { getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig } from '../data/discussion-api.js';
+import { getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig, resolveDiscussionLlmApi } from '../data/discussion-api.js';
+import { hasExplicitDiscussionApiProvider, safePanelConfigSaveError } from '../data/panel-config-receipt.js';
 import { LORE_UPDATE_PROMPT } from '../data/world-lore.js';
 import {
     DEFAULT_SUMMARY_TRIGGER_SETTINGS,
@@ -21,21 +22,24 @@ const configModuleBody = parse(source, { ecmaVersion: 'latest', sourceType: 'mod
     .map(node => source.slice(node.start, node.end))
     .join('\n');
 
-function setupConfigReadback(readback) {
+function setupConfigReadback(readback, read = snapshot => snapshot) {
     const calls = [];
     let cached = null;
     let written;
     const configApi = vm.runInNewContext(
-        `${configModuleBody}\n({ getSummaryPanelConfig, saveSummaryPanelConfigVerified })`,
+        `${configModuleBody}\n({ getSummaryPanelConfig, getVectorConfig, saveSummaryPanelConfigVerified,
+          readSummaryPanelConfigFromServer, applySummaryPanelConfigSnapshot, loadConfigFromServer })`,
         {
             structuredClone, PROFILE_UPDATE_PROMPT, EVENT_MEMORY_ROLES, LORE_UPDATE_PROMPT, normalizeInjectionSettings,
-            getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig,
+            getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig, hasExplicitDiscussionApiProvider,
             DEFAULT_SUMMARY_TRIGGER_SETTINGS, getUnpersistedSummaryTriggerFields, normalizeSummaryTriggerSettings,
+            xbLog: { info() {}, warn() {} },
             localStorage: {
                 getItem: () => cached,
                 setItem: (_key, json) => { calls.push('cache'); cached = json; },
             },
             CommonSettingStorage: {
+                get: async () => read(structuredClone(written)),
                 setAndSave: async (key, config, options) => {
                     assert.equal(key, 'storySummaryPanelConfig');
                     assert.equal(options.silent, false);
@@ -136,4 +140,92 @@ test('服务器回读解析失败时，不把原始配置片段带入保存错�
     await assert.rejects(config.saveSummaryPanelConfigVerified({}), {
         message: '保存后读取配置失败，请重试',
     });
+});
+
+const hostSource = await readFile(new URL('../story-summary.js', import.meta.url), 'utf8');
+const hostNames = new Set(['sendSavedConfigToFrame', 'persistFramePanelConfig', 'handleFrameMessage']);
+const hostPanelCode = parse(hostSource, { ecmaVersion: 'latest', sourceType: 'module' }).body
+    .filter(node => hostNames.has(node.id?.name))
+    .map(node => hostSource.slice(node.start, node.end)).join('\n');
+
+function setupHost(config, changeVectorConfig) {
+    const posted = [];
+    const iframe = {};
+    const noop = () => {};
+    const host = vm.createContext({
+        ...config, changeVectorConfig, hasExplicitDiscussionApiProvider, safePanelConfigSaveError,
+        panelConfigLoadSeq: 0, panelConfigSaveSeq: 0, panelConfigSaveInFlight: null,
+        document: { getElementById: () => iframe }, isTrustedMessage: () => true,
+        postToFrame: message => posted.push(structuredClone(message)), BUILTIN_SUMMARY_PROMPTS: {},
+        MODULE_ID: 'fixture', xbLog: { warn: noop, error: noop }, autoSummary: { resume: noop },
+        getContext: () => ({ chatId: 'fixture' }), getHideUiSettings: () => ({}), getSummaryStore: () => ({}),
+        cancelRecallAndClearPrompt: noop, logRecallRuntimeCheckpoint: noop, warmupActiveVectorCache: noop,
+        sendVectorConfigToFrame: noop, sendFrameBaseData: noop,
+    });
+    vm.runInContext(hostPanelCode, host);
+    return { ...host, posted, reload: id => host.sendSavedConfigToFrame(iframe, id),
+        save: (id, cfg) => host.handleFrameMessage({ data: { type: 'SAVE_PANEL_CONFIG', requestId: id, config: cfg } }) };
+}
+
+test('host writes and rereads independent st, rejects old delayed loads, and routes back to summary after explicit save', async () => {
+    const api = { provider: 'openai', url: 'https://summary.invalid', model: 'fixture-summary' };
+    const initial = { api };
+    let releaseRead;
+    let readCalls = 0;
+    const config = setupConfigReadback(saved => saved, saved => {
+        if (readCalls++ === 0) return new Promise(resolve => { releaseRead = () => resolve(initial); });
+        return saved;
+    });
+    const host = setupHost(config);
+    const delayed = host.reload('stale-load');
+    await host.save('save-st', { api, discussionApi: { provider: 'st' } });
+    assert.equal(host.posted[0].requestId, 'save-st');
+    assert.equal(host.posted[0].success, true);
+    assert.equal(config.getWritten().discussionApi.provider, 'st');
+
+    releaseRead();
+    await delayed;
+    assert.equal(host.posted.length, 1);
+    assert.equal(resolveDiscussionLlmApi(config.getSummaryPanelConfig()).provider, 'st');
+    assert.equal(config.getSummaryPanelConfig().api.provider, 'openai');
+
+    await host.reload('reopened');
+    assert.equal(host.posted.at(-1).requestId, 'reopened');
+    assert.equal(host.posted.at(-1).config.discussionApi.provider, 'st');
+    await host.save('save-summary', { api, discussionApi: { provider: 'summary' } });
+    await host.reload('summary-reopened');
+    assert.equal(host.posted.at(-1).config.discussionApi.provider, 'summary');
+    assert.equal(resolveDiscussionLlmApi(config.getSummaryPanelConfig()).model, 'fixture-summary');
+});
+
+test('a superseded server snapshot cannot change the cache during deferred vector apply or activation', async () => {
+    const deferred = [];
+    const config = setupConfigReadback(saved => saved, () => new Promise(resolve => deferred.push(resolve)));
+    const read = config.readSummaryPanelConfigFromServer();
+    const activation = config.loadConfigFromServer();
+    deferred.shift()({ vector: { enabled: true } });
+    const snapshot = await read;
+    await config.saveSummaryPanelConfigVerified({ discussionApi: { provider: 'st' } });
+    deferred.shift()({ discussionApi: { provider: 'summary' } });
+    assert.equal((await activation).discussionApi.provider, 'st');
+    assert.equal(config.applySummaryPanelConfigSnapshot(snapshot), null);
+    assert.equal(config.getSummaryPanelConfig().discussionApi.provider, 'st');
+    assert.equal(config.getVectorConfig().enabled, false);
+});
+
+test('cancelled vector transition and omitted discussion readback cannot report successful saves', async () => {
+    const config = setupConfigReadback(({ discussionApi: _discarded, ...legacy }) => legacy);
+    const host = setupHost(config, async () => undefined);
+    await host.save('cancelled', { discussionApi: { provider: 'st' }, vector: { enabled: true } });
+    assert.equal(config.getWritten(), undefined);
+    assert.deepEqual(host.posted[0], {
+        type: 'PANEL_CONFIG_SAVE_RESULT', requestId: 'cancelled', success: false, error: '配置切换已取消，未保存设置',
+    });
+    for (const provider of ['st', 'summary']) {
+        await host.save(`omitted-${provider}`, { discussionApi: { provider } });
+        assert.equal(host.posted.at(-1).success, false);
+        assert.match(host.posted.at(-1).error, /讨论 API 渠道未写入/);
+        assert.equal(host.posted.at(-1).config, undefined);
+    }
+    assert.equal(config.getSummaryPanelConfig().discussionApi.provider, 'summary');
 });

@@ -7,8 +7,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <title>剧情总结 · Story Summary</title>
-    <link rel="stylesheet" href="story-summary.css">
-    <link rel="stylesheet" href="memory-enhancements.css">
+    <link rel="stylesheet" href="story-summary.css?v=memory.12">
+    <link rel="stylesheet" href="memory-enhancements.css?v=memory.12">
     <style>
         #xb-frame-boot {
             position: fixed;
@@ -68,7 +68,7 @@
         <header>
             <div>
                 <h1 style="user-select: none;">剧情<span>总结</span></h1>
-                <div class="subtitle">Story Summary · Memory+ 11 · 人物底稿 / 世界观设定 / 剧情时间卡</div>
+                <div class="subtitle">Story Summary · Memory+ 12 · 人物底稿 / 世界观设定 / 剧情时间卡</div>
             </div>
             <div class="stats">
                 <div class="stat">
@@ -333,7 +333,7 @@
                         <div class="settings-row hidden" id="api-key-row">
                             <div class="settings-field full">
                                 <label>API KEY</label>
-                                <input type="password" id="api-key" placeholder="保存到小白X配置">
+                                <input type="password" class="api-password-input" id="api-key" placeholder="保存到小白X配置">
                             </div>
                         </div>
                         <div class="settings-row hidden" id="api-model-manual-row">
@@ -427,9 +427,9 @@
                         <div class="settings-row hidden" id="discussion-api-key-row">
                             <div class="settings-field full">
                                 <label for="discussion-api-key">讨论 API KEY / 密码</label>
-                                <div style="display:flex; gap:8px; align-items:center;">
-                                    <input type="password" id="discussion-api-key" placeholder="保存到小白X配置" style="flex:1;">
-                                    <button type="button" class="btn btn-sm" id="discussion-api-key-toggle" style="flex:0 0 auto; min-width:64px;">显示</button>
+                                <div class="api-password-control">
+                                    <input type="password" class="api-password-input" id="discussion-api-key" placeholder="保存到小白X配置">
+                                    <button type="button" class="btn btn-sm api-password-toggle" id="discussion-api-key-toggle" aria-controls="discussion-api-key">显示</button>
                                 </div>
                             </div>
                         </div>
@@ -657,9 +657,9 @@
                                                 <div class="settings-row" id="l0-api-key-row">
                                                     <div class="settings-field full">
                                                         <label>API KEY</label>
-                                                        <div style="display:flex; gap:8px; align-items:center;">
-                                                            <input type="password" id="l0-api-key" placeholder="sk-xxx" style="flex:1;">
-                                                            <button type="button" class="btn btn-sm" id="l0-api-key-toggle" style="flex:0 0 auto; min-width:64px;">显示</button>
+                                                        <div class="api-password-control">
+                                                            <input type="password" class="api-password-input" id="l0-api-key" placeholder="sk-xxx">
+                                                            <button type="button" class="btn btn-sm api-password-toggle" id="l0-api-key-toggle" aria-controls="l0-api-key">显示</button>
                                                         </div>
                                                     </div>
                                                 </div>
@@ -710,9 +710,9 @@
                                                 <div class="settings-row" id="embedding-api-key-row">
                                                     <div class="settings-field full">
                                                         <label>API KEY</label>
-                                                        <div style="display:flex; gap:8px; align-items:center;">
-                                                            <input type="password" id="embedding-api-key" placeholder="sk-xxx" style="flex:1;">
-                                                            <button type="button" class="btn btn-sm" id="embedding-api-key-toggle" style="flex:0 0 auto; min-width:64px;">显示</button>
+                                                        <div class="api-password-control">
+                                                            <input type="password" class="api-password-input" id="embedding-api-key" placeholder="sk-xxx">
+                                                            <button type="button" class="btn btn-sm api-password-toggle" id="embedding-api-key-toggle" aria-controls="embedding-api-key">显示</button>
                                                         </div>
                                                     </div>
                                                 </div>
@@ -763,9 +763,9 @@
                                                 <div class="settings-row" id="rerank-api-key-row">
                                                     <div class="settings-field full">
                                                         <label>API KEY</label>
-                                                        <div style="display:flex; gap:8px; align-items:center;">
-                                                            <input type="password" id="rerank-api-key" placeholder="sk-xxx" style="flex:1;">
-                                                            <button type="button" class="btn btn-sm" id="rerank-api-key-toggle" style="flex:0 0 auto; min-width:64px;">显示</button>
+                                                        <div class="api-password-control">
+                                                            <input type="password" class="api-password-input" id="rerank-api-key" placeholder="sk-xxx">
+                                                            <button type="button" class="btn btn-sm api-password-toggle" id="rerank-api-key-toggle" aria-controls="rerank-api-key">显示</button>
                                                         </div>
                                                     </div>
                                                 </div>
@@ -1291,7 +1291,7 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js" onerror="document.querySelector('#xb-frame-boot .xb-frame-boot-text').textContent = '加载失败，请刷新重试';"></script>
-    <script type="module" src="story-summary-ui.js" onerror="document.querySelector('#xb-frame-boot .xb-frame-boot-text').textContent = '加载失败，请刷新重试';"></script>
+    <script type="module" src="story-summary-ui.js?v=memory.12" onerror="document.querySelector('#xb-frame-boot .xb-frame-boot-text').textContent = '加载失败，请刷新重试';"></script>
     <!-- Confirm Modal -->
     <div class="modal" id="confirm-modal">
         <div class="modal-bg" id="confirm-backdrop"></div>

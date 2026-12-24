@@ -5,7 +5,8 @@ import { orderSummaryEvents, projectEditedSummaryEvents } from './data/events.js
 import { formatCharacterProfiles, normalizeProfiles } from './data/character-profiles.js';
 import { formatWorldLore, normalizeLore } from './data/world-lore.js';
 import { normalizeInjectionSettings } from './data/injection-settings.js';
-import { normalizeDiscussionApiConfig } from './data/discussion-api.js';
+import { getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig } from './data/discussion-api.js';
+import { matchesPanelConfigReceipt, safePanelConfigSaveError } from './data/panel-config-receipt.js';
 import { formatPlotCards, normalizePlotCards } from './data/plot-cards.js';
 import { mountEventEditor, mountLoreEditor, mountProfileEditor, renderLorePanel, renderProfilesPanel } from './ui/memory-editors.js';
 import {
@@ -359,8 +360,8 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     let activeRelationTooltip = null;
     let lastRecallLogText = '';
     let modelListFetchedThisIframe = false;
-    let discussionModelListFetchedThisIframe = false;
-    let configSaveSeq = 0;
+    let discussionModels = [];
+    let configRequestSeq = 0;
     let summaryModelFetchSeq = 0;
     let pendingSummaryModelFetchRequestId = '';
     let summaryModelFetchTimeoutId = null;
@@ -375,7 +376,6 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         profiles: createMemoryDiscussionSession('profiles'),
         lore: createMemoryDiscussionSession('lore'),
     };
-    let settingsSaveTimeoutId = null;
     let currentChatSummaryEnabled = true;
     let currentChatSummaryPending = true;
     let currentChatSummaryState = null;
@@ -383,7 +383,9 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     let autoSummaryPendingFloors = null;
     let panelConfigLoadedFromServer = false;
     let settingsOpenedWithServerConfig = false;
-    const pendingConfigSaveRequests = new Map();
+    let panelConfigLoadRequestId = '';
+    let pendingConfigSave = null;
+    const CONFIG_RETRY_HINT = '请刷新整个酒馆页面后重试。';
 
     // ═══════════════════════════════════════════════════════════════════════════
     // Messaging
@@ -397,9 +399,14 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         return !!(localGenerating || vectorGenerating || anchorGenerating);
     }
 
-    function nextConfigSaveRequestId() {
-        configSaveSeq += 1;
-        return `summary-config-save-${Date.now()}-${configSaveSeq}`;
+    function nextConfigRequestId(action) {
+        configRequestSeq += 1;
+        return `summary-config-${action}-${Date.now()}-${configRequestSeq}`;
+    }
+
+    function requestPanelConfig(type = 'REQUEST_PANEL_CONFIG') {
+        panelConfigLoadRequestId = nextConfigRequestId('load');
+        postMsg(type, { requestId: panelConfigLoadRequestId });
     }
 
     function nextSummaryModelFetchRequestId() {
@@ -434,14 +441,10 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     }
 
     function resetSettingsSaveUi() {
-        if (settingsSaveTimeoutId) {
-            clearTimeout(settingsSaveTimeoutId);
-            settingsSaveTimeoutId = null;
-        }
         const btn = $('settings-save');
         if (btn) {
-            btn.disabled = false;
-            btn.textContent = '保存';
+            btn.disabled = !settingsOpenedWithServerConfig || Boolean(pendingConfigSave);
+            btn.textContent = !settingsOpenedWithServerConfig ? '等待配置...' : pendingConfigSave ? '保存中...' : '保存';
         }
     }
 
@@ -602,26 +605,10 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     }
 
     function applyConfig(cfg) {
-        if (!cfg) return;
-        const currentApiKey = String(config.api?.key || '').trim();
-        const currentInputKey = String($('api-key')?.value || '').trim();
         Object.assign(config.api, cfg.api || {});
         normalizeSummaryApiConfigUI(config.api);
-        if (!String(config.api.key || '').trim() && (currentInputKey || currentApiKey)) {
-            config.api.key = currentInputKey || currentApiKey;
-        }
         config.api.modelCache = [];
-        const currentDiscussionKey = String(config.discussionApi?.key || '').trim();
-        const currentDiscussionInputKey = String($('discussion-api-key')?.value || '').trim();
         config.discussionApi = normalizeDiscussionApiConfig(cfg.discussionApi);
-        if (
-            config.discussionApi.provider !== 'summary'
-            && config.discussionApi.provider !== 'st'
-            && !String(config.discussionApi.key || '').trim()
-            && (currentDiscussionInputKey || currentDiscussionKey)
-        ) {
-            config.discussionApi.key = currentDiscussionInputKey || currentDiscussionKey;
-        }
         Object.assign(config.gen, cfg.gen || {});
         savedTriggerSettings = normalizeSummaryTriggerSettings(cfg.trigger);
         Object.assign(config.trigger, cfg.trigger || {}, savedTriggerSettings);
@@ -636,7 +623,6 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         if (cfg.vector) config.vector = normalizeVectorConfigUI(cfg.vector);
         syncVectorBoundaryControl(config.vector?.enabled, config.ui.hideSummarized);
         renderAutoSummaryStatus();
-        localStorage.setItem('summary_panel_config', JSON.stringify(config));
     }
 
     function normalizeSummaryApiConfigUI(apiCfg = {}) {
@@ -658,57 +644,46 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     }
 
     function saveConfig(options = {}) {
+        const statusId = options.statusId || 'api-connect-status';
+        const statusEl = $(statusId);
+        if (!settingsOpenedWithServerConfig || pendingConfigSave) return Promise.resolve(false);
         try {
             const settingsOpen = $('settings-modal')?.classList.contains('active');
-            if (settingsOpen) {
-                config.vector = getVectorConfig();
-                config.textFilterRules = collectFilterRules();
-            }
-            if (!config.vector) {
-                config.vector = {
-                    enabled: false,
-                    engine: 'online',
-                    l0Concurrency: 10,
-                    eventRerankEnabled: true,
-                    summarizedEvidenceBudget: 4000,
-                    l0Api: { provider: 'siliconflow', url: 'https://api.siliconflow.cn/v1', key: '', model: 'Qwen/Qwen3-8B', modelCache: [] },
-                    embeddingApi: { provider: 'siliconflow', url: 'https://api.siliconflow.cn/v1', key: '', model: 'BAAI/bge-m3', modelCache: [] },
-                    rerankApi: { provider: 'siliconflow', url: 'https://api.siliconflow.cn/v1', key: '', model: 'BAAI/bge-reranker-v2-m3', modelCache: [] }
-                };
-            }
-            const requestId = nextConfigSaveRequestId();
-            const statusId = options.statusId || 'api-connect-status';
-            const statusEl = $(statusId);
-            const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 0;
+            const snapshot = JSON.parse(JSON.stringify({
+                ...(options.draft || config),
+                ...(settingsOpen ? { vector: getVectorConfig(), textFilterRules: collectFilterRules() } : {}),
+            }));
+            const requestId = nextConfigRequestId('save');
             if (statusEl && options.loadingMessage) {
                 setStatusText(statusEl, options.loadingMessage, 'loading');
             }
 
-            return new Promise(resolve => {
-                let timeoutId = null;
-                if (timeoutMs > 0) {
-                    timeoutId = setTimeout(() => {
-                        pendingConfigSaveRequests.delete(requestId);
-                        setStatusText(statusEl, `${options.errorPrefix || '保存失败：'}请求超时（>${Math.round(timeoutMs / 1000)}s）`, 'error');
-                        resolve(false);
-                    }, timeoutMs);
-                }
-                pendingConfigSaveRequests.set(requestId, {
-                    resolve,
-                    statusId,
-                    successMessage: options.successMessage || '配置已保存',
-                    errorPrefix: options.errorPrefix || '保存失败：',
-                    timeoutId,
-                });
-                const configToSave = options.triggerSettings
-                    ? { ...config, trigger: { ...config.trigger, ...options.triggerSettings } }
-                    : config;
-                postMsg('SAVE_PANEL_CONFIG', { config: configToSave, requestId });
-            });
-        } catch (e) {
-            console.error('saveConfig error:', e);
+            let resolveSave;
+            const saved = new Promise(resolve => { resolveSave = resolve; });
+            const timeoutId = setTimeout(() => {
+                finishConfigSave(false, '保存超时，未确认服务器写入。');
+            }, 5000);
+            pendingConfigSave = {
+                requestId, snapshot, resolve: resolveSave, statusId, timeoutId,
+                successMessage: options.successMessage || '配置已保存',
+            };
+            resetSettingsSaveUi();
+            postMsg('SAVE_PANEL_CONFIG', { config: snapshot, requestId });
+            return saved;
+        } catch {
+            if (pendingConfigSave) finishConfigSave(false, '无法发送保存请求。');
+            else setStatusText(statusEl, `保存失败。${CONFIG_RETRY_HINT}`, 'error');
             return Promise.resolve(false);
         }
+    }
+
+    function finishConfigSave(success, message) {
+        const pending = pendingConfigSave;
+        pendingConfigSave = null;
+        clearTimeout(pending.timeoutId);
+        setStatusText($(pending.statusId), success ? pending.successMessage : `${message}${CONFIG_RETRY_HINT}`, success ? 'success' : 'error');
+        resetSettingsSaveUi();
+        pending.resolve(success);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -1263,9 +1238,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     function updateDiscussionProviderUI(provider) {
         const pv = DISCUSSION_PROVIDER_DEFAULTS[provider] || DISCUSSION_PROVIDER_DEFAULTS.summary;
         const hideConnection = provider === 'summary' || provider === 'st';
-        const hasModelCache = discussionModelListFetchedThisIframe
-            && Array.isArray(config.discussionApi.modelCache)
-            && config.discussionApi.modelCache.length > 0;
+        const hasModelCache = discussionModels.length > 0;
 
         $('discussion-api-url-row').classList.toggle('hidden', hideConnection);
         $('discussion-api-key-row').classList.toggle('hidden', !pv.needKey);
@@ -1278,19 +1251,38 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         if (!hideConnection && !urlInput.value && pv.url) urlInput.value = pv.url;
     }
 
+    function fillDiscussionApiFields(discussionApi) {
+        discussionModels = [];
+        $('discussion-api-provider').value = discussionApi.provider;
+        $('discussion-api-url').value = discussionApi.url;
+        $('discussion-api-key').value = discussionApi.key;
+        $('discussion-api-key').type = 'password';
+        $('discussion-api-key-toggle').textContent = '显示';
+        $('discussion-api-model-text').value = discussionApi.model;
+        setSelectOptions($('discussion-api-model-select'), [], '请选择');
+        updateDiscussionProviderUI(discussionApi.provider);
+    }
+
+    function readDiscussionApiFields() {
+        return normalizeDiscussionApiConfig({
+            provider: $('discussion-api-provider').value,
+            url: $('discussion-api-url').value,
+            key: $('discussion-api-key').value,
+            model: $('discussion-api-model-text').value,
+        });
+    }
+
     function openSettings() {
         $('settings-save-status').textContent = '';
         $('api-provider').value = config.api.provider;
         $('api-url').value = config.api.url;
         $('api-key').value = config.api.key;
         $('api-model-text').value = config.api.model;
-        const discussionApi = normalizeDiscussionApiConfig(config.discussionApi);
-        $('discussion-api-provider').value = discussionApi.provider;
-        $('discussion-api-url').value = discussionApi.url;
-        $('discussion-api-key').value = discussionApi.key;
-        $('discussion-api-key').type = 'password';
-        if ($('discussion-api-key-toggle')) $('discussion-api-key-toggle').textContent = '显示';
-        $('discussion-api-model-text').value = discussionApi.model;
+        fillDiscussionApiFields(config.discussionApi);
+        if (pendingConfigSave?.statusId === 'settings-save-status') {
+            pendingConfigSave.reopenedDiscussionApi = readDiscussionApiFields();
+            setStatusText($('settings-save-status'), '保存中...', 'loading');
+        }
         $('gen-temp').value = config.gen.temperature ?? '';
         $('gen-top-p').value = config.gen.top_p ?? '';
         $('gen-top-k').value = config.gen.top_k ?? '';
@@ -1325,27 +1317,15 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         } else {
             setSelectOptions($('api-model-select'), [], '请选择');
         }
-        if (Array.isArray(config.discussionApi.modelCache) && config.discussionApi.modelCache.length) {
-            setSelectOptions($('discussion-api-model-select'), config.discussionApi.modelCache, '请选择');
-            $('discussion-api-model-select').value = config.discussionApi.modelCache.includes(discussionApi.model) ? discussionApi.model : '';
-        } else {
-            setSelectOptions($('discussion-api-model-select'), [], '请选择');
-        }
-
         updateProviderUI(config.api.provider);
-        updateDiscussionProviderUI(discussionApi.provider);
         if (config.vector) loadVectorConfig(config.vector);
         renderFilterRules(Array.isArray(config.textFilterRules) ? config.textFilterRules : DEFAULT_FILTER_RULES);
         settingsOpenedWithServerConfig = panelConfigLoadedFromServer;
         if (!settingsOpenedWithServerConfig) {
-            postMsg('REQUEST_PANEL_CONFIG');
+            requestPanelConfig();
             setStatusText($('api-connect-status'), '正在读取服务器配置，请稍候再保存', 'loading');
         }
-        const saveBtn = $('settings-save');
-        if (saveBtn) {
-            saveBtn.disabled = !settingsOpenedWithServerConfig;
-            saveBtn.textContent = settingsOpenedWithServerConfig ? '保存' : '等待配置...';
-        }
+        resetSettingsSaveUi();
 
         // Initialize sub-options visibility
         const autoSummaryOptions = $('auto-summary-options');
@@ -1368,53 +1348,54 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         postMsg('SETTINGS_OPENED');
     }
 
-    function collectSettingsFormToConfig() {
+    function collectSettingsDraft() {
         const pn = id => { const v = $(id).value; return v === '' ? null : parseFloat(v); };
         const provider = $('api-provider').value;
 
-        config.api.provider = provider;
-        config.api.url = $('api-url').value;
-        config.api.key = $('api-key').value;
-        config.api.model = provider === 'st' ? '' : $('api-model-text').value.trim();
-        config.api.modelCache = [];
-
-        const discussionProvider = $('discussion-api-provider').value;
-        config.discussionApi = normalizeDiscussionApiConfig({
-            provider: discussionProvider,
-            url: $('discussion-api-url').value,
-            key: $('discussion-api-key').value,
-            model: $('discussion-api-model-text').value,
-        });
-
-        config.gen.temperature = pn('gen-temp');
-        config.gen.top_p = pn('gen-top-p');
-        config.gen.top_k = pn('gen-top-k');
-        config.gen.presence_penalty = pn('gen-presence');
-        config.gen.frequency_penalty = pn('gen-frequency');
-
-        const triggerSettings = normalizeSummaryTriggerSettings({
-            timing: $('trigger-timing').value,
-            enabled: $('trigger-enabled').checked,
-            interval: $('trigger-interval').value,
-            delayFloors: $('trigger-delay-floors').value,
-        });
-        config.trigger.role = $('trigger-role').value || 'system';
-        config.trigger.useStream = $('trigger-stream').checked;
-        config.trigger.maxPerRun = parseInt($('trigger-max-per-run').value) || 100;
-        config.trigger.wrapperHead = $('trigger-wrapper-head').value;
-        config.trigger.wrapperTail = $('trigger-wrapper-tail').value;
-        config.trigger.forceInsertAtEnd = $('trigger-insert-at-end').checked;
-        Object.assign(config.trigger, normalizeInjectionSettings({
+        const trigger = {
+            ...config.trigger,
+            ...normalizeSummaryTriggerSettings({
+                timing: $('trigger-timing').value,
+                enabled: $('trigger-enabled').checked,
+                interval: $('trigger-interval').value,
+                delayFloors: $('trigger-delay-floors').value,
+            }),
+            role: $('trigger-role').value || 'system',
+            useStream: $('trigger-stream').checked,
+            maxPerRun: parseInt($('trigger-max-per-run').value) || 100,
+            wrapperHead: $('trigger-wrapper-head').value,
+            wrapperTail: $('trigger-wrapper-tail').value,
+            forceInsertAtEnd: $('trigger-insert-at-end').checked,
+        };
+        Object.assign(trigger, normalizeInjectionSettings({
             injectionMode: $('injection-mode').value,
             injectionDepth: $('injection-depth').value,
             profileCharBudget: $('profile-char-budget').value,
             loreCharBudget: $('lore-char-budget').value,
-            forceInsertAtEnd: config.trigger.forceInsertAtEnd,
+            forceInsertAtEnd: trigger.forceInsertAtEnd,
         }));
-        config.prompts.memoryTemplate = $('memory-prompt-template').value;
-        config.textFilterRules = collectFilterRules();
-        config.vector = getVectorConfig();
-        return triggerSettings;
+        return {
+            ...config,
+            api: {
+                ...config.api,
+                provider,
+                url: $('api-url').value,
+                key: $('api-key').value,
+                model: provider === 'st' ? '' : $('api-model-text').value.trim(),
+                modelCache: [],
+            },
+            discussionApi: readDiscussionApiFields(),
+            gen: {
+                ...config.gen,
+                temperature: pn('gen-temp'),
+                top_p: pn('gen-top-p'),
+                top_k: pn('gen-top-k'),
+                presence_penalty: pn('gen-presence'),
+                frequency_penalty: pn('gen-frequency'),
+            },
+            trigger,
+            prompts: { ...config.prompts, memoryTemplate: $('memory-prompt-template').value },
+        };
     }
 
     function fillBuiltInSummaryPromptFields() {
@@ -1431,34 +1412,22 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
 
     async function saveSettings() {
         if (!settingsOpenedWithServerConfig) {
-            postMsg('REQUEST_PANEL_CONFIG');
+            requestPanelConfig();
             setStatusText($('settings-save-status'), '服务器配置尚未加载完成，请关闭设置后重开再保存', 'error');
             return false;
         }
-        const triggerSettings = collectSettingsFormToConfig();
-        const btn = $('settings-save');
-        const statusEl = $('settings-save-status');
-        resetSettingsSaveUi();
-        if (btn) {
-            btn.disabled = true;
-            btn.textContent = '保存中...';
-        }
-        if (statusEl) setStatusText(statusEl, '保存中...', 'loading');
-        const savePromise = saveConfig({
-            triggerSettings,
+        if (pendingConfigSave) return false;
+        return saveConfig({
+            draft: collectSettingsDraft(),
             statusId: 'settings-save-status',
             loadingMessage: '保存中...',
-            successMessage: '配置已保存',
-            timeoutMs: 5000,
         });
-        const saved = await savePromise;
-        resetSettingsSaveUi();
-        return saved;
     }
 
     function closeSettings() {
-        resetSettingsSaveUi();
         settingsOpenedWithServerConfig = false;
+        pendingDiscussionModelFetchRequestId = '';
+        resetDiscussionModelFetchUi();
         $('settings-modal').classList.remove('active');
         postMsg('SETTINGS_CLOSED');
     }
@@ -2626,31 +2595,32 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
             }
 
             case 'LOAD_PANEL_CONFIG':
+                if (panelConfigLoadedFromServer || (d.requestId && d.requestId !== panelConfigLoadRequestId)) break;
+                if (!d.config || typeof d.config !== 'object' || Array.isArray(d.config)) break;
                 panelConfigLoadedFromServer = true;
                 applyBuiltInSummaryPrompts(d.builtInSummaryPrompts);
-                if (d.config) applyConfig(d.config);
+                applyConfig(d.config);
                 if ($('settings-modal')?.classList.contains('active') && !settingsOpenedWithServerConfig) {
                     openSettings();
                 }
                 break;
 
             case 'PANEL_CONFIG_SAVE_RESULT': {
-                const pending = pendingConfigSaveRequests.get(d.requestId || '');
-                if (pending) {
-                    pendingConfigSaveRequests.delete(d.requestId || '');
-                    if (pending.timeoutId) clearTimeout(pending.timeoutId);
-                    const statusEl = $(pending.statusId);
-                    if (d.success) {
-                        if (d.config) applyConfig(d.config);
-                        setStatusText(statusEl, pending.successMessage, 'success');
-                        pending.resolve(true);
-                    } else {
-                        setStatusText(statusEl, `${pending.errorPrefix}${d.error || '未知错误'}`, 'error');
-                        pending.resolve(false);
-                    }
-                } else if (d.success && d.config) {
-                    applyConfig(d.config);
+                const pending = pendingConfigSave;
+                if (!pending || pending.requestId !== d.requestId) break;
+                if (d.success !== true || !matchesPanelConfigReceipt(pending.snapshot, d.config)) {
+                    const reason = safePanelConfigSaveError(d.error);
+                    const message = d.success === true ? '保存回执不完整或与本次设置不符，未确认写入。'
+                        : reason ? `保存失败：${reason}。` : '保存失败，未确认服务器写入。';
+                    finishConfigSave(false, message);
+                    break;
                 }
+                applyConfig(d.config);
+                if (pending.reopenedDiscussionApi && settingsOpenedWithServerConfig
+                    && !getUnpersistedDiscussionApiFields(pending.reopenedDiscussionApi, readDiscussionApiFields()).length) {
+                    fillDiscussionApiFields(config.discussionApi);
+                }
+                finishConfigSave(true);
                 break;
             }
 
@@ -2679,14 +2649,12 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
                     pendingDiscussionModelFetchRequestId = '';
                     resetDiscussionModelFetchUi();
 
-                    config.discussionApi.modelCache = models;
-                    discussionModelListFetchedThisIframe = models.length > 0;
-                    setSelectOptions($('discussion-api-model-select'), config.discussionApi.modelCache, '请选择');
+                    discussionModels = models;
+                    setSelectOptions($('discussion-api-model-select'), discussionModels, '请选择');
                     $('discussion-api-model-select-row').classList.toggle('hidden', !models.length);
 
                     const currentModel = $('discussion-api-model-text').value.trim();
                     if (!currentModel && models.length) {
-                        config.discussionApi.model = models[0];
                         $('discussion-api-model-text').value = models[0];
                         $('discussion-api-model-select').value = models[0];
                     } else if (currentModel) {
@@ -2934,10 +2902,10 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         };
 
         $('discussion-api-provider').onchange = e => {
-            const pv = DISCUSSION_PROVIDER_DEFAULTS[e.target.value] || DISCUSSION_PROVIDER_DEFAULTS.summary;
             $('discussion-api-url').value = '';
-            discussionModelListFetchedThisIframe = false;
-            config.discussionApi.modelCache = [];
+            pendingDiscussionModelFetchRequestId = '';
+            resetDiscussionModelFetchUi();
+            discussionModels = [];
             setSelectOptions($('discussion-api-model-select'), [], '请选择');
             $('discussion-api-connect-status').textContent = '';
             updateDiscussionProviderUI(e.target.value);
@@ -2950,13 +2918,9 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
             toggleBtn.textContent = showing ? '显示' : '隐藏';
         };
         $('btn-discussion-connect').onclick = fetchDiscussionModels;
-        $('discussion-api-model-text').oninput = e => { config.discussionApi.model = e.target.value.trim(); };
         $('discussion-api-model-select').onchange = e => {
             const value = e.target.value || '';
-            if (value) {
-                $('discussion-api-model-text').value = value;
-                config.discussionApi.model = value;
-            }
+            if (value) $('discussion-api-model-text').value = value;
         };
         $('btn-reset-memory-prompt-template').onclick = () => {
             $('memory-prompt-template').value = DEFAULT_MEMORY_PROMPT_TEMPLATE;
@@ -3131,7 +3095,9 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         // === THEME SWITCHER ===
         (function () {
             const STORAGE_KEY = 'xb-theme-alt';
-            const CSS_MAP = { default: 'story-summary.css', dark: 'story-summary.css', neo: 'story-summary-a.css', 'neo-dark': 'story-summary-a.css' };
+            const standard = 'story-summary.css?v=memory.12';
+            const alt = 'story-summary-a.css?v=memory.12';
+            const CSS_MAP = { default: standard, dark: standard, neo: alt, 'neo-dark': alt };
             const link = document.querySelector('link[rel="stylesheet"]');
             const sel = document.getElementById('theme-select');
             if (!link || !sel) return;
@@ -3160,7 +3126,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         // === END THEME SWITCHER ===
 
         // Notify parent
-        postMsg('FRAME_READY');
+        requestPanelConfig('FRAME_READY');
         document.body.classList.remove('xb-frame-loading');
     }
 
