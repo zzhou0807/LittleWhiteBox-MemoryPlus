@@ -7,6 +7,11 @@ import { formatWorldLore, normalizeLore } from './data/world-lore.js';
 import { normalizeInjectionSettings } from './data/injection-settings.js';
 import { formatPlotCards, normalizePlotCards } from './data/plot-cards.js';
 import { mountEventEditor, mountLoreEditor, mountProfileEditor, renderLorePanel, renderProfilesPanel } from './ui/memory-editors.js';
+import {
+    createMemoryDiscussionSession,
+    mountMemoryDiscussionPanel,
+    resetMemoryDiscussionSession,
+} from './ui/memory-discussion-panel.js';
 import { mountPlotCards } from './ui/plot-cards.js';
 import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSummaryTriggerSettings } from './ui/trigger-settings.js';
 
@@ -355,6 +360,11 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     let timelineHasRenderedEvents = false;
     let currentTimelineChatId = '';
     let plotCardsUi = null;
+    let activeMemoryDiscussionUi = null;
+    const memoryDiscussionSessions = {
+        profiles: createMemoryDiscussionSession('profiles'),
+        lore: createMemoryDiscussionSession('lore'),
+    };
     let settingsSaveTimeoutId = null;
     let currentChatSummaryEnabled = true;
     let currentChatSummaryPending = true;
@@ -2166,11 +2176,32 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         };
     }
 
-    function openEditor(section) {
+    function syncMemoryDiscussionChat(nextChatId, forceReset = false) {
+        const normalizedChatId = typeof nextChatId === 'string' ? nextChatId : '';
+        for (const session of Object.values(memoryDiscussionSessions)) {
+            if (!forceReset && session.chatId === normalizedChatId) continue;
+            if (session.pending) {
+                postMsg('MEMORY_CANCEL', { chatId: session.pending.chatId, requestId: session.pending.requestId });
+            }
+            resetMemoryDiscussionSession(session, normalizedChatId);
+        }
+    }
+
+    function openEditor(section, options = {}) {
         currentEditSection = section;
         const meta = SECTION_META[section];
         const es = $('editor-struct');
         const ta = $('editor-ta');
+        const discussionSlot = $('editor-discussion');
+        const modalBox = $('editor-modal')?.querySelector('.modal-box');
+
+        activeMemoryDiscussionUi?.dispose();
+        activeMemoryDiscussionUi = null;
+        if (discussionSlot) {
+            discussionSlot.replaceChildren();
+            discussionSlot.classList.add('hidden');
+        }
+        modalBox?.classList.toggle('memory-editor-modal-wide', section === 'profiles' || section === 'lore');
 
         $('editor-title').textContent = meta.title;
         $('editor-hint').textContent = meta.hint;
@@ -2201,12 +2232,39 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
             else if (section === 'lore') loreEditor = mountLoreEditor(es, summaryData.lore);
         }
 
+        if ((section === 'profiles' || section === 'lore') && discussionSlot) {
+            const session = memoryDiscussionSessions[section];
+            if (session.chatId !== currentTimelineChatId) {
+                syncMemoryDiscussionChat(currentTimelineChatId);
+            }
+            discussionSlot.classList.remove('hidden');
+            const editorHandle = section === 'profiles' ? profileEditor : loreEditor;
+            activeMemoryDiscussionUi = mountMemoryDiscussionPanel(discussionSlot, {
+                target: section,
+                session,
+                postMessage: postMsg,
+                getExistingEntries: () => editorHandle?.getSummary?.() || [],
+                onApplyDraft: entries => editorHandle?.applyDraft?.(entries) || { added: 0, updated: 0, names: [] },
+                onApplyAndSave: () => saveEditor(),
+                initialOpen: Boolean(options.openDiscussion || session.messages.length || session.draft),
+            });
+        }
+
         $('editor-modal').classList.add('active');
         $('editor-modal').querySelector('.modal-body').scrollTop = 0;
+        if (options.openDiscussion) activeMemoryDiscussionUi?.focusComposer();
         postMsg('EDITOR_OPENED');
     }
 
     function closeEditor() {
+        activeMemoryDiscussionUi?.dispose();
+        activeMemoryDiscussionUi = null;
+        const discussionSlot = $('editor-discussion');
+        if (discussionSlot) {
+            discussionSlot.replaceChildren();
+            discussionSlot.classList.add('hidden');
+        }
+        $('editor-modal')?.querySelector('.modal-box')?.classList.remove('memory-editor-modal-wide');
         $('editor-modal').classList.remove('active');
         currentEditSection = null;
         postMsg('EDITOR_CLOSED');
@@ -2387,6 +2445,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
                         if (currentEditSection) closeEditor();
                         currentTimelineChatId = nextChatId;
                         timelineHasRenderedEvents = false;
+                        syncMemoryDiscussionChat(nextChatId, true);
                     }
                     if (p.keywords) renderKeywords(p.keywords);
                     if (p.events) renderTimeline(p.events);
@@ -2412,6 +2471,10 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
                 plotCardsUi?.handleResult(d);
                 break;
 
+            case 'MEMORY_RESULT':
+                activeMemoryDiscussionUi?.handleResult(d);
+                break;
+
             case 'SUMMARY_CLEARED': {
                 const cleared = d.payload || {};
                 const t = cleared.totalFloors || 0;
@@ -2428,6 +2491,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
                 summaryData = { keywords: [], events: [], characters: { main: [], relationships: [] }, arcs: [], facts: [], profiles: [], lore: [] };
                 currentTimelineChatId = clearedChatId;
                 timelineHasRenderedEvents = false;
+                syncMemoryDiscussionChat(clearedChatId, true);
                 plotCardsUi?.setTimeline(clearedChatId, cleared.plotCards || [], cleared.plotFloor);
                 renderKeywords([]);
                 renderTimeline([]);
@@ -2646,6 +2710,8 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         $('plot-backdrop').onclick = closePlot;
         // Section edit buttons
         $$('.sec-btn[data-section]').forEach(b => b.onclick = () => openEditor(b.dataset.section));
+        $('btn-profiles-discuss').onclick = () => openEditor('profiles', { openDiscussion: true });
+        $('btn-lore-discuss').onclick = () => openEditor('lore', { openDiscussion: true });
 
         // Editor modal
         $('editor-backdrop').onclick = closeEditor;

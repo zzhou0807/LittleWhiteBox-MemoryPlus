@@ -68,7 +68,7 @@
         <header>
             <div>
                 <h1 style="user-select: none;">剧情<span>总结</span></h1>
-                <div class="subtitle">Story Summary · Memory+ 9 · 人物底稿 / 世界观设定 / 剧情时间卡</div>
+                <div class="subtitle">Story Summary · Memory+ 10 · 人物底稿 / 世界观设定 / 剧情时间卡</div>
             </div>
             <div class="stats">
                 <div class="stat">
@@ -164,7 +164,10 @@
                 <section class="card memory-profiles">
                     <div class="sec-head">
                         <div class="sec-title">人物基础档案</div>
-                        <button class="sec-btn" data-section="profiles">编辑 / 审核</button>
+                        <div class="sec-actions">
+                            <button class="sec-btn" id="btn-profiles-discuss" type="button">AI 讨论</button>
+                            <button class="sec-btn" data-section="profiles" type="button">编辑 / 审核</button>
+                        </div>
                     </div>
                     <p class="memory-muted">固定人设单独保存 · 锁定字段须审核 · 常驻档案不依赖向量召回</p>
                     <div class="memory-profiles-list scroll" id="base-profiles-list"></div>
@@ -173,7 +176,10 @@
                 <section class="card memory-profiles">
                     <div class="sec-head">
                         <div class="sec-title">世界观设定</div>
-                        <button class="sec-btn" data-section="lore">编辑 / 审核</button>
+                        <div class="sec-actions">
+                            <button class="sec-btn" id="btn-lore-discuss" type="button">AI 讨论</button>
+                            <button class="sec-btn" data-section="lore" type="button">编辑 / 审核</button>
+                        </div>
                     </div>
                     <p class="memory-muted">城市 / 物品 / 药水 / 魔法等固定设定 · 锁定字段须审核 · 常驻设定不依赖向量召回</p>
                     <div class="memory-profiles-list scroll" id="world-lore-list"></div>
@@ -253,6 +259,7 @@
             </div>
             <div class="modal-body">
                 <div class="editor-hint" id="editor-hint"></div>
+                <div id="editor-discussion" class="hidden"></div>
                 <div id="editor-struct" class="hidden"></div>
                 <textarea class="editor-ta" id="editor-ta"></textarea>
                 <div class="editor-err" id="editor-err"></div>

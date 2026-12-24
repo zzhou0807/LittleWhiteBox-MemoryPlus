@@ -390,12 +390,21 @@ test('frame routes discussion and only cancels a matching current chat request',
         document: { getElementById: () => ({}) }, isTrustedMessage: () => true,
         getContext: () => ({ chatId: 'a' }),
         plotDiscussion: { discuss: data => { calls.push(['discuss', data.requestId]); }, cancel: (...args) => calls.push(['cancel', ...args]) },
+        memoryDiscussion: { discuss: data => { calls.push(['memory-discuss', data.target, data.requestId]); }, cancel: (...args) => calls.push(['memory-cancel', ...args]) },
     });
     await host.handleFrameMessage({ data: { type: 'PLOT_DISCUSS', chatId: 'a', requestId: 'r' } });
     await host.handleFrameMessage({ data: { type: 'PLOT_CANCEL', chatId: 'a' } });
     await host.handleFrameMessage({ data: { type: 'PLOT_CANCEL', chatId: 'old', requestId: 'r' } });
     await host.handleFrameMessage({ data: { type: 'PLOT_CANCEL', chatId: 'a', requestId: 'r' } });
-    assert.equal(JSON.stringify(calls), JSON.stringify([['discuss', 'r'], ['cancel', 'a', 'r']]));
+    await host.handleFrameMessage({ data: { type: 'MEMORY_DISCUSS', chatId: 'a', requestId: 'm1', target: 'profiles' } });
+    await host.handleFrameMessage({ data: { type: 'MEMORY_CANCEL', chatId: 'old', requestId: 'm1' } });
+    await host.handleFrameMessage({ data: { type: 'MEMORY_CANCEL', chatId: 'a', requestId: 'm1' } });
+    assert.equal(JSON.stringify(calls), JSON.stringify([
+        ['discuss', 'r'],
+        ['cancel', 'a', 'r'],
+        ['memory-discuss', 'profiles', 'm1'],
+        ['memory-cancel', 'a', 'm1'],
+    ]));
 });
 
 test('plot completion uses the real summary transport with fake ST and host responses only', async () => {

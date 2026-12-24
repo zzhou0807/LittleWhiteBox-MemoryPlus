@@ -1,6 +1,7 @@
 import { mergeProfileUpdates, normalizeProfiles, stampEditedProfiles } from '../../modules/story-summary/data/character-profiles.js';
 import { stampEditedSummaryEvents } from '../../modules/story-summary/data/events.js';
 import { mergeLoreUpdates, normalizeLore, stampEditedLore } from '../../modules/story-summary/data/world-lore.js';
+import { buildMemoryDiscussionRequest } from '../../modules/story-summary/generate/memory-discussion.js';
 import { buildPlotRequest } from '../../modules/story-summary/generate/plot-discussion.js';
 
 const frame = document.getElementById('preview');
@@ -42,6 +43,7 @@ const summary = {
 };
 const plotChats = new Map([[summary.chatId, summary.plotCards], ['local-fiction-second', []]]);
 const plotRequests = new Map();
+const memoryRequests = new Map();
 const previewPlotChat = Array.from({ length: summary.plotFloor + 1 }, (_entry, floor) => ({
     name: floor % 2 ? '青岚' : '林舟',
     is_user: floor % 2 === 0,
@@ -141,6 +143,121 @@ window.addEventListener('message', event => {
         clearTimeout(plotRequests.get(key));
         plotRequests.delete(key);
         status.textContent = '已取消本地模拟请求。';
+    } else if (data.type === 'MEMORY_DISCUSS') {
+        if (data.chatId !== summary.chatId || !Array.isArray(data.messages)) return;
+        const scenario = document.getElementById('plot-scenario').value;
+        const key = `${data.chatId}:${data.requestId}`;
+        const timer = setTimeout(() => {
+            memoryRequests.delete(key);
+            if (data.chatId !== summary.chatId) return;
+            const result = { chatId: data.chatId, requestId: data.requestId, target: data.target };
+            if (scenario === 'error') {
+                result.error = '这是预览沙盒模拟的失败，可重试。';
+            } else if (data.mode === 'draft') {
+                if (data.target === 'profiles') {
+                    result.reply = '已生成 2 条人物档案草稿，请核对后应用或保存。';
+                    result.draft = {
+                        entries: [
+                            {
+                                name: '林舟',
+                                aliases: ['小舟'],
+                                pinned: true,
+                                fields: {
+                                    background: '',
+                                    appearance: '背着旧藤药篓，袖口总沾着淡淡草木气。',
+                                    personality: '',
+                                    values: '',
+                                    speech: '',
+                                    motivation: '',
+                                    abilities: '熟悉常见山林药草，能用气味分辨清醒草是否失活。',
+                                    notes: '',
+                                },
+                            },
+                            {
+                                name: '沈渡',
+                                aliases: ['渡船老人'],
+                                pinned: true,
+                                fields: {
+                                    background: '长年守在药谷外河渡口的撑船老人。',
+                                    appearance: '披着褪色蓑衣，左手缺了一截小指。',
+                                    personality: '寡言守信，讨厌打听客人的私事。',
+                                    values: '收了渡资就一定把人送到对岸。',
+                                    speech: '句子很短，多用反问提醒路况。',
+                                    motivation: '',
+                                    abilities: '熟悉起雾夜里的暗礁水路。',
+                                    notes: '',
+                                },
+                            },
+                        ],
+                    };
+                } else {
+                    result.reply = '已生成 2 条世界观设定草稿，请核对后应用或保存。';
+                    result.draft = {
+                        entries: [
+                            {
+                                name: '药谷',
+                                category: 'city',
+                                aliases: ['雾药谷'],
+                                pinned: true,
+                                fields: {
+                                    overview: '',
+                                    details: '谷中石阶尽头有一座按季节开市的秋日药市。',
+                                    rules: '',
+                                    notes: '外人须由谷中向导引路才能避开毒瘴岔路。',
+                                },
+                            },
+                            {
+                                name: '渡口封航规矩',
+                                category: 'world',
+                                aliases: ['黄昏封船'],
+                                pinned: true,
+                                fields: {
+                                    overview: '药谷外河在日落后全面禁航的通行惯例。',
+                                    details: '每日暮钟响后撤去渡板，只有持药市铜牌的急船可破例。',
+                                    rules: '雾浓看不清对岸灯笼时，即使持牌也不得强行开船。',
+                                    notes: '',
+                                },
+                            },
+                        ],
+                    };
+                }
+            } else {
+                result.reply = data.target === 'profiles'
+                    ? '可以先把「林舟」的外貌与药草辨识能力补齐，再把新出场的「沈渡」整理成独立档案。还有哪些固定习惯或底线需要写入？'
+                    : '可以把「药谷」的秋日药市补充到现有条目，再新建一条「渡口封航规矩」作为世界总则。你希望再细化哪些限制条件？';
+            }
+            if (!result.error) {
+                const isFixtureChat = data.chatId === 'local-fiction-fixture';
+                try {
+                    const { contextInfo, memoryInfo } = buildMemoryDiscussionRequest({
+                        target: data.target,
+                        messages: data.messages,
+                        mode: data.mode,
+                        chat: isFixtureChat ? previewPlotChat : [],
+                        json: isFixtureChat ? summary : {},
+                        lastSummarizedMesId: isFixtureChat ? summary.lastSummarizedMesId : -1,
+                        contextLimit: data.contextLimit,
+                        summaryLimit: data.summaryLimit,
+                        historyLimit: data.historyLimit,
+                        includeProfiles: data.includeProfiles,
+                        includeLore: data.includeLore,
+                        trigger: config.trigger,
+                    });
+                    result.contextInfo = contextInfo;
+                    result.memoryInfo = memoryInfo;
+                } catch {
+                    result.error = '预览沙盒无法构建设定讨论请求，可重试。';
+                }
+            }
+            send('MEMORY_RESULT', result);
+        }, scenario === 'slow' ? 5000 : 350);
+        memoryRequests.set(key, timer);
+        status.textContent = '设定讨论与草稿均为本地虚构响应，没有连接模型。';
+    } else if (data.type === 'MEMORY_CANCEL') {
+        const key = `${data.chatId}:${data.requestId}`;
+        clearTimeout(memoryRequests.get(key));
+        memoryRequests.delete(key);
+        status.textContent = '已取消本地模拟设定讨论请求。';
     } else if (data.type === 'REQUEST_GENERATE') {
         send('GENERATION_STATE', { isGenerating: false });
         status.textContent = '已拦截模型请求。此沙盒不会连接任何 API。';

@@ -178,7 +178,7 @@ function fitSummaryRecord(record, limit, serialized, factOverhead) {
     return clipped ? { index: record.index, serialized: JSON.stringify(clipped), partial: true } : null;
 }
 
-function buildReferenceSummary(json, limit) {
+export function buildReferenceSummary(json, limit) {
     const eventSource = Array.isArray(json?.events) ? json.events : [];
     const factSource = Array.isArray(json?.facts) ? json.facts : [];
     if (limit === 0) {
@@ -235,7 +235,7 @@ function buildReferenceSummary(json, limit) {
     return { content, info: { limit, chars: content.length, events: selectedEvents.length, facts: selectedFacts.length, omitted } };
 }
 
-function buildDiscussionHistory(messages, limit) {
+export function buildDiscussionHistory(messages, limit) {
     const latestUserIndex = messages.findLastIndex(item => item.role === 'user');
     if (latestUserIndex < 0) throw new Error('invalid_plot_messages');
     const question = messages[latestUserIndex].content.trim();
@@ -331,7 +331,7 @@ export function parsePlotDraft(raw) {
         leadFloors: card.leadFloors ?? 10, status: card.status ?? 'active' }])[0];
 }
 
-function isChatReplyStreaming({ chat, streamingProcessor }) {
+export function isChatReplyStreaming({ chat, streamingProcessor }) {
     if (streamingProcessor?.isFinished !== false || streamingProcessor.isStopped === true
         || streamingProcessor.abortController?.signal?.aborted) return false;
     const floor = streamingProcessor.messageId;
@@ -343,7 +343,7 @@ function isChatReplyStreaming({ chat, streamingProcessor }) {
     return floor >= latestVisible;
 }
 
-function isContextWindowError(error) {
+export function isContextWindowError(error) {
     const pattern = /\b(?:context[_ -]length[_ -]exceeded|maximum context length|(?:input|prompt) (?:is )?too long)\b/i;
     return [error, error?.error, error?.body, error?.cause, error?.response?.data, error?.response?.data?.error].some(detail => (
         [detail, detail?.code, detail?.message].some(value => typeof value === 'string' && pattern.test(value))

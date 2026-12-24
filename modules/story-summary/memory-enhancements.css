@@ -96,6 +96,20 @@
 .plot-entry { flex: 0 0 auto; }
 .plot-entry-count { margin-top: 8px; }
 .plot-modal-box { width: min(960px, 96vw); max-width: 960px; }
+.memory-editor-modal-wide { width: min(960px, 96vw); max-width: 960px; }
+.memory-discuss-drawer { margin-bottom: 14px; border: 1px solid var(--bdr); border-radius: 10px; background: var(--bg2); }
+.memory-discuss-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 11px 14px; font-weight: 600; font-size: .88rem; cursor: pointer; list-style: none; }
+.memory-discuss-summary::-webkit-details-marker { display: none; }
+.memory-discuss-body { display: grid; gap: 10px; padding: 0 14px 14px; border-top: 1px solid var(--bdr); padding-top: 12px; }
+.memory-discuss-body [hidden] { display: none !important; }
+.memory-discuss-body :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.memory-draft-preview { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--acc); border-radius: 10px; background: var(--bg3); min-width: 0; }
+.memory-draft-preview h4 { margin: 0; color: var(--txt); font-size: .88rem; }
+.memory-draft-list { display: grid; gap: 10px; min-width: 0; }
+.memory-draft-card { display: grid; gap: 6px; padding: 11px 12px; border: 1px solid var(--bdr); border-radius: 8px; background: var(--bg2); min-width: 0; }
+.memory-draft-field { display: grid; gap: 3px; padding-top: 6px; border-top: 1px dashed var(--bdr); font-size: .8rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.memory-draft-field strong { color: var(--txt3); font-size: .74rem; }
+.memory-draft-field p { margin: 0; line-height: 1.6; }
 .plot-close { font-size: 25px; line-height: 1; }
 #plot-app { display: grid; gap: 16px; }
 #plot-app [hidden] { display: none !important; }
@@ -151,6 +165,10 @@
     .memory-event .struct-actions { justify-content: flex-start; }
     .memory-profile-field { padding: 9px; }
     .plot-modal-box { width: 100%; max-width: 100%; }
+    .memory-editor-modal-wide { width: 100%; max-width: 100%; }
+    .memory-discuss-summary { min-height: 44px; padding: 11px 12px; }
+    .memory-discuss-body { padding: 11px 11px 12px; }
+    .memory-draft-preview { padding: 10px; }
     .plot-section { padding: 11px; }
     .plot-memory-settings > summary { min-height: 44px; padding-block: 12px; }
     .plot-memory-ranges, .plot-memory-readout { grid-template-columns: minmax(0, 1fr); }

@@ -349,6 +349,76 @@ export function mountProfileEditor(container, rawProfiles, knownNames = []) {
             }
             return normalizeProfiles(result);
         },
+        getSummary() {
+            return [...cards.children].map(card => {
+                const current = readCard(card);
+                const fields = {};
+                for (const key of Object.keys(PROFILE_FIELDS)) fields[key] = current.fields[key].value;
+                return { name: current.name, aliases: current.aliases, pinned: current.pinned, fields };
+            });
+        },
+        applyDraft(entries) {
+            const list = Array.isArray(entries) ? entries : [];
+            let added = 0;
+            let updated = 0;
+            const names = [];
+            for (const draftEntry of list) {
+                if (!draftEntry || typeof draftEntry.name !== 'string' || !draftEntry.name.trim()) continue;
+                const targetKeys = new Set([
+                    draftEntry.name.trim().toLowerCase(),
+                    ...(Array.isArray(draftEntry.aliases) ? draftEntry.aliases.map(item => String(item || '').trim().toLowerCase()).filter(Boolean) : []),
+                ]);
+                const matchedCard = [...cards.children].find(card => {
+                    const current = readCard(card);
+                    const currentKeys = [current.name.toLowerCase(), ...current.aliases.map(item => item.toLowerCase())];
+                    return currentKeys.some(key => key && targetKeys.has(key));
+                });
+                if (matchedCard) {
+                    const current = readCard(matchedCard);
+                    const mergedAliases = [...new Set([
+                        ...current.aliases,
+                        ...(Array.isArray(draftEntry.aliases) ? draftEntry.aliases.map(item => String(item || '').trim()).filter(Boolean) : []),
+                    ])].filter(alias => alias.toLowerCase() !== current.name.toLowerCase());
+                    current.aliases = mergedAliases;
+                    if (typeof draftEntry.pinned === 'boolean') current.pinned = draftEntry.pinned;
+                    for (const key of Object.keys(PROFILE_FIELDS)) {
+                        const nextValue = typeof draftEntry.fields?.[key] === 'string' ? draftEntry.fields[key].trim() : '';
+                        if (!nextValue) continue;
+                        current.fields[key].value = nextValue;
+                        current.fields[key].evidence = 'AI 讨论生成';
+                    }
+                    const replacement = createCard(current);
+                    replacement.open = true;
+                    matchedCard.replaceWith(replacement);
+                    states.delete(matchedCard);
+                    updated += 1;
+                    names.push(current.name);
+                } else {
+                    const fields = {};
+                    for (const key of Object.keys(PROFILE_FIELDS)) {
+                        const nextValue = typeof draftEntry.fields?.[key] === 'string' ? draftEntry.fields[key].trim() : '';
+                        if (nextValue) fields[key] = { value: nextValue, locked: true, evidence: 'AI 讨论生成' };
+                    }
+                    const created = createCard({
+                        id: uniqueId('person'),
+                        name: draftEntry.name.trim(),
+                        aliases: Array.isArray(draftEntry.aliases) ? draftEntry.aliases : [],
+                        pinned: draftEntry.pinned !== false,
+                        fields,
+                    });
+                    created.open = true;
+                    cards.append(created);
+                    added += 1;
+                    names.push(draftEntry.name.trim());
+                }
+            }
+            search.value = '';
+            refresh();
+            if (added || updated) {
+                say(`已应用 AI 草稿（新增 ${added} 条、更新 ${updated} 条），核对后点击底部“保存”生效。`);
+            }
+            return { added, updated, names };
+        },
     };
 }
 
@@ -500,6 +570,80 @@ export function mountLoreEditor(container, rawLore) {
                 names.add(entry.name.toLowerCase());
             }
             return normalizeLore(result);
+        },
+        getSummary() {
+            return [...cards.children].map(card => {
+                const current = readCard(card);
+                const fields = {};
+                for (const key of Object.keys(LORE_FIELDS)) fields[key] = current.fields[key].value;
+                return { name: current.name, category: current.category, aliases: current.aliases, pinned: current.pinned, fields };
+            });
+        },
+        applyDraft(entries) {
+            const list = Array.isArray(entries) ? entries : [];
+            let added = 0;
+            let updated = 0;
+            const names = [];
+            for (const draftEntry of list) {
+                if (!draftEntry || typeof draftEntry.name !== 'string' || !draftEntry.name.trim()) continue;
+                const targetKeys = new Set([
+                    draftEntry.name.trim().toLowerCase(),
+                    ...(Array.isArray(draftEntry.aliases) ? draftEntry.aliases.map(item => String(item || '').trim().toLowerCase()).filter(Boolean) : []),
+                ]);
+                const matchedCard = [...cards.children].find(card => {
+                    const current = readCard(card);
+                    const currentKeys = [current.name.toLowerCase(), ...current.aliases.map(item => item.toLowerCase())];
+                    return currentKeys.some(key => key && targetKeys.has(key));
+                });
+                if (matchedCard) {
+                    const current = readCard(matchedCard);
+                    const mergedAliases = [...new Set([
+                        ...current.aliases,
+                        ...(Array.isArray(draftEntry.aliases) ? draftEntry.aliases.map(item => String(item || '').trim()).filter(Boolean) : []),
+                    ])].filter(alias => alias.toLowerCase() !== current.name.toLowerCase());
+                    current.aliases = mergedAliases;
+                    if (draftEntry.category && Object.hasOwn(LORE_CATEGORIES, draftEntry.category)) {
+                        current.category = draftEntry.category;
+                    }
+                    if (typeof draftEntry.pinned === 'boolean') current.pinned = draftEntry.pinned;
+                    for (const key of Object.keys(LORE_FIELDS)) {
+                        const nextValue = typeof draftEntry.fields?.[key] === 'string' ? draftEntry.fields[key].trim() : '';
+                        if (!nextValue) continue;
+                        current.fields[key].value = nextValue;
+                        current.fields[key].evidence = 'AI 讨论生成';
+                    }
+                    const replacement = createCard(current);
+                    replacement.open = true;
+                    matchedCard.replaceWith(replacement);
+                    states.delete(matchedCard);
+                    updated += 1;
+                    names.push(current.name);
+                } else {
+                    const fields = {};
+                    for (const key of Object.keys(LORE_FIELDS)) {
+                        const nextValue = typeof draftEntry.fields?.[key] === 'string' ? draftEntry.fields[key].trim() : '';
+                        if (nextValue) fields[key] = { value: nextValue, locked: true, evidence: 'AI 讨论生成' };
+                    }
+                    const created = createCard({
+                        id: uniqueId('lore'),
+                        name: draftEntry.name.trim(),
+                        category: draftEntry.category && Object.hasOwn(LORE_CATEGORIES, draftEntry.category) ? draftEntry.category : 'custom',
+                        aliases: Array.isArray(draftEntry.aliases) ? draftEntry.aliases : [],
+                        pinned: draftEntry.pinned !== false,
+                        fields,
+                    });
+                    created.open = true;
+                    cards.append(created);
+                    added += 1;
+                    names.push(draftEntry.name.trim());
+                }
+            }
+            search.value = '';
+            refresh();
+            if (added || updated) {
+                say(`已应用 AI 草稿（新增 ${added} 条、更新 ${updated} 条），核对后点击底部“保存”生效。`);
+            }
+            return { added, updated, names };
         },
     };
 }

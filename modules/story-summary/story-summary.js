@@ -98,6 +98,7 @@ import { buildIncrementalSlice, runSummaryGeneration } from "./generate/generato
 import { createAutoSummary } from "./generate/auto-summary.js";
 import { createSummaryGenerationCancelledError, generatePlotCompletion } from "./generate/llm.js";
 import { createPlotDiscussionController } from "./generate/plot-discussion.js";
+import { createMemoryDiscussionController } from "./generate/memory-discussion.js";
 
 // vector service
 import { embed, getEngineFingerprint, testOnlineService } from "./vector/utils/embedder.js";
@@ -198,6 +199,13 @@ const SUMMARY_MODEL_FETCH_TIMEOUT_MS = 5000;
 let chatSummaryStateChanging = false;
 let activeSummaryExecution = null;
 const plotDiscussion = createPlotDiscussionController({
+    getContext,
+    getStore: () => chat_metadata?.extensions?.[EXT_ID]?.storySummary,
+    getConfig: getSummaryPanelConfig,
+    generate: generatePlotCompletion,
+    post: postToFrame,
+});
+const memoryDiscussion = createMemoryDiscussionController({
     getContext,
     getStore: () => chat_metadata?.extensions?.[EXT_ID]?.storySummary,
     getConfig: getSummaryPanelConfig,
@@ -740,7 +748,7 @@ function postToFrame(payload) {
     const iframe = document.getElementById("xiaobaix-story-summary-iframe");
     if (!iframe?.contentWindow) return;
     if (!frameReady) {
-        if (payload?.type === 'PLOT_RESULT') return;
+        if (payload?.type === 'PLOT_RESULT' || payload?.type === 'MEMORY_RESULT') return;
         pendingFrameMessages.push(payload);
         return;
     }
@@ -2077,6 +2085,7 @@ function showOverlay() {
 
 function hideOverlay() {
     plotDiscussion.cancel();
+    memoryDiscussion.cancel();
     removeBackupManagerModal();
     document.getElementById("xiaobaix-story-summary-overlay")?.remove();
     overlayCreated = false;
@@ -3221,6 +3230,14 @@ async function handleFrameMessage(event) {
 
         case "PLOT_CANCEL":
             if (data.chatId && data.requestId && data.chatId === getContext()?.chatId) plotDiscussion.cancel(data.chatId, data.requestId);
+            break;
+
+        case "MEMORY_DISCUSS":
+            void memoryDiscussion.discuss(data);
+            break;
+
+        case "MEMORY_CANCEL":
+            if (data.chatId && data.requestId && data.chatId === getContext()?.chatId) memoryDiscussion.cancel(data.chatId, data.requestId);
             break;
 
         case "FRAME_READY": {
@@ -4681,6 +4698,7 @@ async function registerEvents() {
         autoSummary.reset();
         activeChatId = getContext().chatId || null;
         plotDiscussion.cancel();
+        memoryDiscussion.cancel();
         cancelRecallAndClearPrompt('chat-changed');
         cancelActiveSummaryExecution();
         cancelEmbeddingWriteTasks('Chat changed');
@@ -4765,6 +4783,7 @@ async function unregisterEvents() {
 async function runStorySummaryTeardown() {
     autoSummary.reset();
     plotDiscussion.cancel();
+    memoryDiscussion.cancel();
     cancelActiveSummaryExecution();
     cancelRecallAndClearPrompt('unregistered');
     invalidateLexicalIndex();

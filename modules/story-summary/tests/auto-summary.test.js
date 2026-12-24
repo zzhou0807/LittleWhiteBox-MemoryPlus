@@ -103,7 +103,7 @@ function fixture({ timing = 'before_user', autoEnabled = true, delay = 0, interv
         handleGenerationAfterCommands: noop, handleViewportChangeForBackground: noop,
         handleChatChanged: noop, handleMessageDeleted: noop, handleMessageSwiped: noop, handleMessageUpdated: noop, handleChatDeleted: noop,
         runStorySummaryRecallInterceptor: noop, registerGenerateInterceptor: noop, unregisterGenerateInterceptor: noop,
-        GENERATE_INTERCEPTOR_ORDER: { STORY_SUMMARY: 1 }, plotDiscussion: { cancel: noop },
+        GENERATE_INTERCEPTOR_ORDER: { STORY_SUMMARY: 1 }, plotDiscussion: { cancel: noop }, memoryDiscussion: { cancel: noop },
         cancelActiveRecall: noop, cancelRecallAndClearPrompt: noop, cancelEmbeddingWriteTasks: noop, cancelHideApplyTimer: noop,
         clearExtensionPrompt: noop, applyHideStateDebounced: noop, refreshEntityLexiconAndWarmup: noop,
         scheduleVectorIntegrityCheck: noop, resumeVectorWriteCoordinator: noop, clearWarningCooldowns: noop,
