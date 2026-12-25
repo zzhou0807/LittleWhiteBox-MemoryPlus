@@ -46,7 +46,7 @@ test('面板 iframe 模块只显示已确认的设置，按聊天和统计刷新
     try {
         const src = document.querySelector('script[type=module][src]').getAttribute('src');
         const uiModule = new URL(src, page);
-        assert.equal(uiModule.href, new URL('../story-summary-ui.js?v=memory.12', import.meta.url).href);
+        assert.equal(uiModule.href, new URL('../story-summary-ui.js?v=memory.13', import.meta.url).href);
         await import(uiModule.href);
         assert.equal(sent.at(-1).type, 'FRAME_READY');
         assert.match(status(), /已保存设置待读取/);

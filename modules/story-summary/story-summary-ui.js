@@ -5,8 +5,8 @@ import { orderSummaryEvents, projectEditedSummaryEvents } from './data/events.js
 import { formatCharacterProfiles, normalizeProfiles } from './data/character-profiles.js';
 import { formatWorldLore, normalizeLore } from './data/world-lore.js';
 import { normalizeInjectionSettings } from './data/injection-settings.js';
-import { getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig } from './data/discussion-api.js';
-import { matchesPanelConfigReceipt, safePanelConfigSaveError } from './data/panel-config-receipt.js';
+import { isApiConnectionProvider, normalizePanelApiSettings } from './data/api-profiles.js';
+import { matchesPanelConfigReceipt, safePanelConfigSaveError } from './data/panel-config-receipt.js?v=memory.13';
 import { formatPlotCards, normalizePlotCards } from './data/plot-cards.js';
 import { mountEventEditor, mountLoreEditor, mountProfileEditor, renderLorePanel, renderProfilesPanel } from './ui/memory-editors.js';
 import {
@@ -145,14 +145,13 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     })();
 
     const PROVIDER_DEFAULTS = {
-        st: { url: '', needKey: false, canFetch: false },
-        openai: { url: 'https://api.openai.com', needKey: true, canFetch: true },
-        google: { url: 'https://generativelanguage.googleapis.com', needKey: true, canFetch: false },
-        claude: { url: 'https://api.anthropic.com', needKey: true, canFetch: false }
+        openai: { url: 'https://api.openai.com', canFetch: true },
+        google: { url: 'https://generativelanguage.googleapis.com' },
+        claude: { url: 'https://api.anthropic.com' },
     };
-    const DISCUSSION_PROVIDER_DEFAULTS = {
-        summary: { url: '', needKey: false, canFetch: false },
-        ...PROVIDER_DEFAULTS,
+    const SETTINGS_API_CHANNELS = {
+        summary: { field: 'api', prefix: 'api', button: 'btn-connect', label: '连接 / 拉取模型列表', keyHint: '请先填写 API KEY' },
+        discussion: { field: 'discussionApi', prefix: 'discussion-api', button: 'btn-discussion-connect', label: '连接 / 拉取讨论模型列表', keyHint: '请先填写讨论 API KEY' },
     };
     const VECTOR_PROVIDER_DEFAULTS = {
         siliconflow: { url: 'https://api.siliconflow.cn/v1', needKey: true, canFetch: true },
@@ -298,8 +297,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     // ═══════════════════════════════════════════════════════════════════════════
 
     const config = {
-        api: { provider: 'st', url: '', key: '', model: '', modelCache: [] },
-        discussionApi: normalizeDiscussionApiConfig(),
+        ...normalizePanelApiSettings(),
         gen: { temperature: null, top_p: null, top_k: null, presence_penalty: null, frequency_penalty: null },
         trigger: { ...DEFAULT_SUMMARY_TRIGGER_SETTINGS, role: 'system', useStream: true, maxPerRun: 100, wrapperHead: '', wrapperTail: '', forceInsertAtEnd: false },
         ui: { hideSummarized: true, keepVisibleCount: 6, useVectorBoundary: true },
@@ -359,15 +357,9 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     let allLinks = [];
     let activeRelationTooltip = null;
     let lastRecallLogText = '';
-    let modelListFetchedThisIframe = false;
-    let discussionModels = [];
+    let settingsApiDrafts = null;
     let configRequestSeq = 0;
-    let summaryModelFetchSeq = 0;
-    let pendingSummaryModelFetchRequestId = '';
-    let summaryModelFetchTimeoutId = null;
-    let discussionModelFetchSeq = 0;
-    let pendingDiscussionModelFetchRequestId = '';
-    let discussionModelFetchTimeoutId = null;
+    let modelFetchSeq = 0;
     let timelineHasRenderedEvents = false;
     let currentTimelineChatId = '';
     let plotCardsUi = null;
@@ -407,37 +399,6 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     function requestPanelConfig(type = 'REQUEST_PANEL_CONFIG') {
         panelConfigLoadRequestId = nextConfigRequestId('load');
         postMsg(type, { requestId: panelConfigLoadRequestId });
-    }
-
-    function nextSummaryModelFetchRequestId() {
-        summaryModelFetchSeq += 1;
-        return `summary-model-fetch-${Date.now()}-${summaryModelFetchSeq}`;
-    }
-
-    function nextDiscussionModelFetchRequestId() {
-        discussionModelFetchSeq += 1;
-        return `discussion-model-fetch-${Date.now()}-${discussionModelFetchSeq}`;
-    }
-
-    function resetSummaryModelFetchUi() {
-        if (summaryModelFetchTimeoutId) {
-            clearTimeout(summaryModelFetchTimeoutId);
-            summaryModelFetchTimeoutId = null;
-        }
-        $('btn-connect').disabled = false;
-        $('btn-connect').textContent = '连接 / 拉取模型列表';
-    }
-
-    function resetDiscussionModelFetchUi() {
-        if (discussionModelFetchTimeoutId) {
-            clearTimeout(discussionModelFetchTimeoutId);
-            discussionModelFetchTimeoutId = null;
-        }
-        const btn = $('btn-discussion-connect');
-        if (btn) {
-            btn.disabled = false;
-            btn.textContent = '连接 / 拉取讨论模型列表';
-        }
     }
 
     function resetSettingsSaveUi() {
@@ -587,10 +548,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
             const s = localStorage.getItem('summary_panel_config');
             if (s) {
                 const p = JSON.parse(s);
-                Object.assign(config.api, p.api || {});
-                normalizeSummaryApiConfigUI(config.api);
-                config.api.modelCache = [];
-                config.discussionApi = normalizeDiscussionApiConfig(p.discussionApi);
+                Object.assign(config, normalizePanelApiSettings({ api: p.api, discussionApi: p.discussionApi }));
                 Object.assign(config.gen, p.gen || {});
                 Object.assign(config.trigger, p.trigger || {}, normalizeSummaryTriggerSettings(p.trigger));
                 Object.assign(config.ui, p.ui || {});
@@ -605,10 +563,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     }
 
     function applyConfig(cfg) {
-        Object.assign(config.api, cfg.api || {});
-        normalizeSummaryApiConfigUI(config.api);
-        config.api.modelCache = [];
-        config.discussionApi = normalizeDiscussionApiConfig(cfg.discussionApi);
+        Object.assign(config, normalizePanelApiSettings(cfg));
         Object.assign(config.gen, cfg.gen || {});
         savedTriggerSettings = normalizeSummaryTriggerSettings(cfg.trigger);
         Object.assign(config.trigger, cfg.trigger || {}, savedTriggerSettings);
@@ -623,16 +578,6 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         if (cfg.vector) config.vector = normalizeVectorConfigUI(cfg.vector);
         syncVectorBoundaryControl(config.vector?.enabled, config.ui.hideSummarized);
         renderAutoSummaryStatus();
-    }
-
-    function normalizeSummaryApiConfigUI(apiCfg = {}) {
-        if (String(apiCfg.provider || '').toLowerCase() === 'custom') {
-            apiCfg.provider = 'openai';
-        }
-        if (!PROVIDER_DEFAULTS[apiCfg.provider]) {
-            apiCfg.provider = 'st';
-        }
-        return apiCfg;
     }
 
     function applyBuiltInSummaryPrompts(prompts) {
@@ -681,6 +626,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         const pending = pendingConfigSave;
         pendingConfigSave = null;
         clearTimeout(pending.timeoutId);
+        if (pending.reopenedApiSettings) setSettingsApiControlsDisabled(false);
         setStatusText($(pending.statusId), success ? pending.successMessage : `${message}${CONFIG_RETRY_HINT}`, success ? 'success' : 'error');
         resetSettingsSaveUi();
         pending.resolve(success);
@@ -1219,68 +1165,110 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
     // Settings Modal
     // ═══════════════════════════════════════════════════════════════════════════
 
-    function updateProviderUI(provider) {
-        const pv = PROVIDER_DEFAULTS[provider] || PROVIDER_DEFAULTS.openai;
-        const isSt = provider === 'st';
-        const hasModelCache = modelListFetchedThisIframe && Array.isArray(config.api.modelCache) && config.api.modelCache.length > 0;
-
-        $('api-url-row').classList.toggle('hidden', isSt);
-        $('api-key-row').classList.toggle('hidden', !pv.needKey);
-        $('api-model-manual-row').classList.toggle('hidden', isSt);
-        $('api-model-select-row').classList.toggle('hidden', isSt || !hasModelCache);
-        $('api-connect-row').classList.toggle('hidden', isSt || !pv.canFetch);
-        $('api-connect-status').classList.toggle('hidden', isSt || !pv.canFetch);
-
-        const urlInput = $('api-url');
-        if (!urlInput.value && pv.url) urlInput.value = pv.url;
+    function clearSettingsModelFetch(channel, cancel = false) {
+        const draft = settingsApiDrafts?.[channel];
+        const { button, label } = SETTINGS_API_CHANNELS[channel];
+        if (draft) {
+            const { requestId, timeoutId } = draft;
+            draft.requestId = '';
+            draft.timeoutId = null;
+            if (timeoutId !== null) clearTimeout(timeoutId);
+            if (cancel && requestId) postMsg('CANCEL_SUMMARY_MODELS', { requestId });
+        }
+        $(button).disabled = false;
+        $(button).textContent = label;
     }
 
-    function updateDiscussionProviderUI(provider) {
-        const pv = DISCUSSION_PROVIDER_DEFAULTS[provider] || DISCUSSION_PROVIDER_DEFAULTS.summary;
-        const hideConnection = provider === 'summary' || provider === 'st';
-        const hasModelCache = discussionModels.length > 0;
-
-        $('discussion-api-url-row').classList.toggle('hidden', hideConnection);
-        $('discussion-api-key-row').classList.toggle('hidden', !pv.needKey);
-        $('discussion-api-model-manual-row').classList.toggle('hidden', hideConnection);
-        $('discussion-api-model-select-row').classList.toggle('hidden', hideConnection || !hasModelCache);
-        $('discussion-api-connect-row').classList.toggle('hidden', hideConnection || !pv.canFetch);
-        $('discussion-api-connect-status').classList.toggle('hidden', hideConnection || !pv.canFetch);
-
-        const urlInput = $('discussion-api-url');
-        if (!hideConnection && !urlInput.value && pv.url) urlInput.value = pv.url;
+    function renderSettingsModelList(channel, models = []) {
+        const { prefix } = SETTINGS_API_CHANNELS[channel];
+        const model = $(`${prefix}-model-text`).value.trim();
+        const select = $(`${prefix}-model-select`);
+        setSelectOptions(select, models, '请选择');
+        select.value = models.includes(model) ? model : '';
+        $(`${prefix}-model-select-row`).classList.toggle('hidden', !models.length);
     }
 
-    function fillDiscussionApiFields(discussionApi) {
-        discussionModels = [];
-        $('discussion-api-provider').value = discussionApi.provider;
-        $('discussion-api-url').value = discussionApi.url;
-        $('discussion-api-key').value = discussionApi.key;
-        $('discussion-api-key').type = 'password';
-        $('discussion-api-key-toggle').textContent = '显示';
-        $('discussion-api-model-text').value = discussionApi.model;
-        setSelectOptions($('discussion-api-model-select'), [], '请选择');
-        updateDiscussionProviderUI(discussionApi.provider);
+    function writeSettingsApiFields(channel, connection = {}) {
+        const { prefix } = SETTINGS_API_CHANNELS[channel];
+        $(`${prefix}-url`).value = connection.url ?? '';
+        const key = $(`${prefix}-key`);
+        key.type = 'password';
+        key.value = connection.key ?? '';
+        const toggle = $(`${prefix}-key-toggle`);
+        if (toggle) toggle.textContent = '显示';
+        $(`${prefix}-model-text`).value = connection.model ?? '';
+        renderSettingsModelList(channel);
+        setStatusText($(`${prefix}-connect-status`), '');
     }
 
-    function readDiscussionApiFields() {
-        return normalizeDiscussionApiConfig({
-            provider: $('discussion-api-provider').value,
-            url: $('discussion-api-url').value,
-            key: $('discussion-api-key').value,
-            model: $('discussion-api-model-text').value,
-        });
+    function renderSettingsApiChannel(channel) {
+        const { prefix } = SETTINGS_API_CHANNELS[channel];
+        const { provider, profiles } = settingsApiDrafts[channel];
+        const direct = isApiConnectionProvider(provider);
+        const canFetch = PROVIDER_DEFAULTS[provider]?.canFetch === true;
+        $(`${prefix}-provider`).value = provider;
+        writeSettingsApiFields(channel, direct ? (profiles[provider] ?? { url: PROVIDER_DEFAULTS[provider].url }) : {});
+        for (const row of ['url', 'key', 'model-manual']) {
+            $(`${prefix}-${row}-row`).classList.toggle('hidden', !direct);
+        }
+        $(`${prefix}-connect-row`).classList.toggle('hidden', !canFetch);
+        $(`${prefix}-connect-status`).classList.toggle('hidden', !canFetch);
+    }
+
+    function resetSettingsApiDraft(channel) {
+        clearSettingsModelFetch(channel, true);
+        const { field } = SETTINGS_API_CHANNELS[channel];
+        const { provider, url, key, model } = config[field];
+        const profiles = { ...config.apiProfiles[channel] };
+        if (isApiConnectionProvider(provider)) profiles[provider] = { url, key, model };
+        settingsApiDrafts[channel] = { provider, profiles, requestId: '', timeoutId: null };
+        renderSettingsApiChannel(channel);
+    }
+
+    function captureSettingsApiFields(channel) {
+        const draft = settingsApiDrafts[channel];
+        if (!isApiConnectionProvider(draft.provider)) return;
+        const { prefix } = SETTINGS_API_CHANNELS[channel];
+        draft.profiles[draft.provider] = {
+            url: $(`${prefix}-url`).value,
+            key: $(`${prefix}-key`).value,
+            model: $(`${prefix}-model-text`).value,
+        };
+    }
+
+    function readSettingsApiDraft(channel) {
+        captureSettingsApiFields(channel);
+        const { provider, profiles } = settingsApiDrafts[channel];
+        const { [provider]: connection, ...backup } = profiles;
+        return { api: { provider, ...connection }, backup };
+    }
+
+    function switchSettingsApiProvider(channel, provider) {
+        const draft = settingsApiDrafts?.[channel];
+        if (!draft || draft.provider === provider) return;
+        captureSettingsApiFields(channel);
+        clearSettingsModelFetch(channel, true);
+        draft.provider = provider;
+        renderSettingsApiChannel(channel);
+    }
+
+    function setSettingsApiControlsDisabled(disabled) {
+        for (const { prefix, button } of Object.values(SETTINGS_API_CHANNELS)) {
+            for (const field of ['provider', 'url', 'key', 'key-toggle', 'model-text', 'model-select']) {
+                const control = $(`${prefix}-${field}`);
+                if (control) control.disabled = disabled;
+            }
+            $(button).disabled = disabled;
+        }
     }
 
     function openSettings() {
         $('settings-save-status').textContent = '';
-        $('api-provider').value = config.api.provider;
-        $('api-url').value = config.api.url;
-        $('api-key').value = config.api.key;
-        $('api-model-text').value = config.api.model;
-        fillDiscussionApiFields(config.discussionApi);
+        settingsApiDrafts ||= {};
+        for (const channel of Object.keys(SETTINGS_API_CHANNELS)) resetSettingsApiDraft(channel);
         if (pendingConfigSave?.statusId === 'settings-save-status') {
-            pendingConfigSave.reopenedDiscussionApi = readDiscussionApiFields();
+            pendingConfigSave.reopenedApiSettings = true;
+            setSettingsApiControlsDisabled(true);
             setStatusText($('settings-save-status'), '保存中...', 'loading');
         }
         $('gen-temp').value = config.gen.temperature ?? '';
@@ -1311,13 +1299,6 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
 
         syncAutoSummaryControls();
 
-        if (config.api.modelCache.length) {
-            setSelectOptions($('api-model-select'), config.api.modelCache, '请选择');
-            $('api-model-select').value = config.api.modelCache.includes(config.api.model) ? config.api.model : '';
-        } else {
-            setSelectOptions($('api-model-select'), [], '请选择');
-        }
-        updateProviderUI(config.api.provider);
         if (config.vector) loadVectorConfig(config.vector);
         renderFilterRules(Array.isArray(config.textFilterRules) ? config.textFilterRules : DEFAULT_FILTER_RULES);
         settingsOpenedWithServerConfig = panelConfigLoadedFromServer;
@@ -1350,7 +1331,13 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
 
     function collectSettingsDraft() {
         const pn = id => { const v = $(id).value; return v === '' ? null : parseFloat(v); };
-        const provider = $('api-provider').value;
+        const summary = readSettingsApiDraft('summary');
+        const discussion = readSettingsApiDraft('discussion');
+        const apiSettings = normalizePanelApiSettings({
+            api: summary.api,
+            discussionApi: discussion.api,
+            apiProfiles: { summary: summary.backup, discussion: discussion.backup },
+        });
 
         const trigger = {
             ...config.trigger,
@@ -1376,15 +1363,7 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         }));
         return {
             ...config,
-            api: {
-                ...config.api,
-                provider,
-                url: $('api-url').value,
-                key: $('api-key').value,
-                model: provider === 'st' ? '' : $('api-model-text').value.trim(),
-                modelCache: [],
-            },
-            discussionApi: readDiscussionApiFields(),
+            ...apiSettings,
             gen: {
                 ...config.gen,
                 temperature: pn('gen-temp'),
@@ -1426,84 +1405,45 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
 
     function closeSettings() {
         settingsOpenedWithServerConfig = false;
-        pendingDiscussionModelFetchRequestId = '';
-        resetDiscussionModelFetchUi();
+        for (const channel of Object.keys(SETTINGS_API_CHANNELS)) {
+            clearSettingsModelFetch(channel, true);
+            writeSettingsApiFields(channel);
+        }
+        settingsApiDrafts = null;
         $('settings-modal').classList.remove('active');
         postMsg('SETTINGS_CLOSED');
     }
 
-    async function fetchModels() {
-        const btn = $('btn-connect');
-        const statusEl = $('api-connect-status');
-        const provider = $('api-provider').value;
+    function fetchSettingsModels(channel) {
+        const draft = settingsApiDrafts?.[channel];
+        if (!draft) return;
+        const { provider } = draft;
+        const { prefix, button, keyHint } = SETTINGS_API_CHANNELS[channel];
+        const btn = $(button);
+        const statusEl = $(`${prefix}-connect-status`);
 
         if (!PROVIDER_DEFAULTS[provider]?.canFetch) {
             statusEl.textContent = '当前渠道不支持自动拉取模型';
             return;
         }
 
-        const baseUrl = $('api-url').value.trim();
-        const apiKey = $('api-key').value.trim();
+        const baseUrl = $(`${prefix}-url`).value.trim();
+        const apiKey = $(`${prefix}-key`).value.trim();
 
         if (!apiKey) {
-            statusEl.textContent = '请先填写 API KEY';
+            statusEl.textContent = keyHint;
             return;
         }
 
-        const requestId = nextSummaryModelFetchRequestId();
-        pendingSummaryModelFetchRequestId = requestId;
+        clearSettingsModelFetch(channel, true);
+        const requestId = `summary-model-fetch-${Date.now()}-${++modelFetchSeq}`;
+        draft.requestId = requestId;
         btn.disabled = true;
         btn.textContent = '连接中...';
         statusEl.textContent = '连接中...';
-        if (summaryModelFetchTimeoutId) {
-            clearTimeout(summaryModelFetchTimeoutId);
-        }
-        summaryModelFetchTimeoutId = setTimeout(() => {
-            if (pendingSummaryModelFetchRequestId !== requestId) return;
-            pendingSummaryModelFetchRequestId = '';
-            resetSummaryModelFetchUi();
-            setStatusText(statusEl, '拉取失败：请求超时（>5s）', 'error');
-        }, 5000);
-
-        postMsg('FETCH_SUMMARY_MODELS', {
-            requestId,
-            provider,
-            url: baseUrl,
-            apiKey,
-            timeoutMs: 5000,
-        });
-    }
-
-    async function fetchDiscussionModels() {
-        const btn = $('btn-discussion-connect');
-        const statusEl = $('discussion-api-connect-status');
-        const provider = $('discussion-api-provider').value;
-
-        if (!DISCUSSION_PROVIDER_DEFAULTS[provider]?.canFetch) {
-            statusEl.textContent = '当前渠道不支持自动拉取模型';
-            return;
-        }
-
-        const baseUrl = $('discussion-api-url').value.trim();
-        const apiKey = $('discussion-api-key').value.trim();
-
-        if (!apiKey) {
-            statusEl.textContent = '请先填写讨论 API KEY';
-            return;
-        }
-
-        const requestId = nextDiscussionModelFetchRequestId();
-        pendingDiscussionModelFetchRequestId = requestId;
-        btn.disabled = true;
-        btn.textContent = '连接中...';
-        statusEl.textContent = '连接中...';
-        if (discussionModelFetchTimeoutId) {
-            clearTimeout(discussionModelFetchTimeoutId);
-        }
-        discussionModelFetchTimeoutId = setTimeout(() => {
-            if (pendingDiscussionModelFetchRequestId !== requestId) return;
-            pendingDiscussionModelFetchRequestId = '';
-            resetDiscussionModelFetchUi();
+        draft.timeoutId = setTimeout(() => {
+            if (settingsApiDrafts?.[channel]?.requestId !== requestId) return;
+            clearSettingsModelFetch(channel, true);
             setStatusText(statusEl, '拉取失败：请求超时（>5s）', 'error');
         }, 5000);
 
@@ -2616,68 +2556,33 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
                     break;
                 }
                 applyConfig(d.config);
-                if (pending.reopenedDiscussionApi && settingsOpenedWithServerConfig
-                    && !getUnpersistedDiscussionApiFields(pending.reopenedDiscussionApi, readDiscussionApiFields()).length) {
-                    fillDiscussionApiFields(config.discussionApi);
+                if (pending.reopenedApiSettings && settingsOpenedWithServerConfig) {
+                    for (const channel of Object.keys(SETTINGS_API_CHANNELS)) resetSettingsApiDraft(channel);
                 }
                 finishConfigSave(true);
                 break;
             }
 
-            case 'SUMMARY_MODELS': {
+            case 'SUMMARY_MODELS':
+            case 'SUMMARY_MODELS_ERROR': {
                 if (!d.requestId) break;
-                const models = Array.isArray(d.models) ? [...new Set(d.models.filter(Boolean))] : [];
-                if (d.requestId === pendingSummaryModelFetchRequestId) {
-                    pendingSummaryModelFetchRequestId = '';
-                    resetSummaryModelFetchUi();
-
-                    config.api.modelCache = models;
-                    modelListFetchedThisIframe = models.length > 0;
-                    setSelectOptions($('api-model-select'), config.api.modelCache, '请选择');
-                    $('api-model-select-row').classList.toggle('hidden', !models.length);
-
-                    if (!config.api.model && models.length) {
-                        config.api.model = models[0];
-                        $('api-model-text').value = models[0];
-                        $('api-model-select').value = models[0];
-                    } else if (config.api.model) {
-                        $('api-model-select').value = config.api.model;
-                    }
-
-                    setStatusText($('api-connect-status'), `拉取成功：${models.length} 个模型`, 'success');
-                } else if (d.requestId === pendingDiscussionModelFetchRequestId) {
-                    pendingDiscussionModelFetchRequestId = '';
-                    resetDiscussionModelFetchUi();
-
-                    discussionModels = models;
-                    setSelectOptions($('discussion-api-model-select'), discussionModels, '请选择');
-                    $('discussion-api-model-select-row').classList.toggle('hidden', !models.length);
-
-                    const currentModel = $('discussion-api-model-text').value.trim();
-                    if (!currentModel && models.length) {
-                        $('discussion-api-model-text').value = models[0];
-                        $('discussion-api-model-select').value = models[0];
-                    } else if (currentModel) {
-                        $('discussion-api-model-select').value = models.includes(currentModel) ? currentModel : '';
-                    }
-
-                    setStatusText($('discussion-api-connect-status'), `拉取成功：${models.length} 个模型`, 'success');
+                const channel = Object.keys(SETTINGS_API_CHANNELS)
+                    .find(name => settingsApiDrafts?.[name]?.requestId === d.requestId);
+                if (!channel) break;
+                clearSettingsModelFetch(channel);
+                const { prefix } = SETTINGS_API_CHANNELS[channel];
+                const statusEl = $(`${prefix}-connect-status`);
+                if (d.type === 'SUMMARY_MODELS_ERROR') {
+                    setStatusText(statusEl, '拉取失败：' + (d.message || '请检查 URL 和 KEY'), 'error');
+                    break;
                 }
+                const models = Array.isArray(d.models) ? [...new Set(d.models.filter(Boolean))] : [];
+                const input = $(`${prefix}-model-text`);
+                if (!input.value.trim() && models.length) input.value = models[0];
+                renderSettingsModelList(channel, models);
+                setStatusText(statusEl, `拉取成功：${models.length} 个模型`, 'success');
                 break;
             }
-
-            case 'SUMMARY_MODELS_ERROR':
-                if (!d.requestId) break;
-                if (d.requestId === pendingSummaryModelFetchRequestId) {
-                    pendingSummaryModelFetchRequestId = '';
-                    resetSummaryModelFetchUi();
-                    setStatusText($('api-connect-status'), '拉取失败：' + (d.message || '请检查 URL 和 KEY'), 'error');
-                } else if (d.requestId === pendingDiscussionModelFetchRequestId) {
-                    pendingDiscussionModelFetchRequestId = '';
-                    resetDiscussionModelFetchUi();
-                    setStatusText($('discussion-api-connect-status'), '拉取失败：' + (d.message || '请检查 URL 和 KEY'), 'error');
-                }
-                break;
 
             case 'VECTOR_CONFIG':
                 if (d.config) loadVectorConfig(d.config);
@@ -2882,45 +2787,19 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
             };
         });
 
-        // API provider change
-        $('api-provider').onchange = e => {
-            const pv = PROVIDER_DEFAULTS[e.target.value] || PROVIDER_DEFAULTS.openai;
-            $('api-url').value = '';
-            modelListFetchedThisIframe = false;
-            if (!pv.canFetch) config.api.modelCache = [];
-            updateProviderUI(e.target.value);
-        };
-
-        $('btn-connect').onclick = fetchModels;
-        $('api-model-text').oninput = e => { config.api.model = e.target.value.trim(); };
-        $('api-model-select').onchange = e => {
-            const value = e.target.value || '';
-            if (value) {
-                $('api-model-text').value = value;
-                config.api.model = value;
-            }
-        };
-
-        $('discussion-api-provider').onchange = e => {
-            $('discussion-api-url').value = '';
-            pendingDiscussionModelFetchRequestId = '';
-            resetDiscussionModelFetchUi();
-            discussionModels = [];
-            setSelectOptions($('discussion-api-model-select'), [], '请选择');
-            $('discussion-api-connect-status').textContent = '';
-            updateDiscussionProviderUI(e.target.value);
-        };
+        for (const [channel, { prefix, button }] of Object.entries(SETTINGS_API_CHANNELS)) {
+            $(`${prefix}-provider`).onchange = event => switchSettingsApiProvider(channel, event.target.value);
+            $(button).onclick = () => fetchSettingsModels(channel);
+            $(`${prefix}-model-select`).onchange = event => {
+                if (event.target.value) $(`${prefix}-model-text`).value = event.target.value;
+            };
+        }
         $('discussion-api-key-toggle').onclick = () => {
             const input = $('discussion-api-key');
             const toggleBtn = $('discussion-api-key-toggle');
             const showing = input.type === 'text';
             input.type = showing ? 'password' : 'text';
             toggleBtn.textContent = showing ? '显示' : '隐藏';
-        };
-        $('btn-discussion-connect').onclick = fetchDiscussionModels;
-        $('discussion-api-model-select').onchange = e => {
-            const value = e.target.value || '';
-            if (value) $('discussion-api-model-text').value = value;
         };
         $('btn-reset-memory-prompt-template').onclick = () => {
             $('memory-prompt-template').value = DEFAULT_MEMORY_PROMPT_TEMPLATE;
@@ -3095,8 +2974,8 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         // === THEME SWITCHER ===
         (function () {
             const STORAGE_KEY = 'xb-theme-alt';
-            const standard = 'story-summary.css?v=memory.12';
-            const alt = 'story-summary-a.css?v=memory.12';
+            const standard = 'story-summary.css?v=memory.13';
+            const alt = 'story-summary-a.css?v=memory.13';
             const CSS_MAP = { default: standard, dark: standard, neo: alt, 'neo-dark': alt };
             const link = document.querySelector('link[rel="stylesheet"]');
             const sel = document.getElementById('theme-select');

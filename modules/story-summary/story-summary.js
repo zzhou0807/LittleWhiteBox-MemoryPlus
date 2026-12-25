@@ -192,11 +192,12 @@ import { invalidateLexicalIndex, warmupIndex, removeDocumentsByFloor, addEventDo
 
 const MODULE_ID = "storySummary";
 const messageButtonOwnership = createMessageButtonOwnership();
-const iframePath = `${extensionFolderPath}/modules/story-summary/story-summary.html?v=memory.12`;
+const iframePath = `${extensionFolderPath}/modules/story-summary/story-summary.html?v=memory.13`;
 const VALID_SECTIONS = ["keywords", "events", "characters", "arcs", "facts", "profiles", "lore", "plotCards"];
 const MESSAGE_EVENT = "message";
 const SUMMARY_MODEL_FETCH_PROVIDERS = new Set(["openai"]);
 const SUMMARY_MODEL_FETCH_TIMEOUT_MS = 5000;
+const pendingUiModelFetches = new Map();
 let chatSummaryStateChanging = false;
 let activeSummaryExecution = null;
 const plotDiscussion = createPlotDiscussionController({
@@ -329,7 +330,7 @@ function compactRecallRuntimeStatsForLog(statsList = getRecallRuntimeStats()) {
     }).join(" | ");
 }
 
-async function fetchSummaryModelsForUi(payload = {}) {
+async function fetchSummaryModelsForUi(payload, controller) {
     const provider = String(payload?.provider || "").trim().toLowerCase() === "custom"
         ? "openai"
         : String(payload?.provider || "").trim().toLowerCase();
@@ -346,7 +347,6 @@ async function fetchSummaryModelsForUi(payload = {}) {
         throw new Error("请先填写 API KEY");
     }
 
-    const controller = new AbortController();
     const timeoutMs = Math.max(1000, Number(payload?.timeoutMs) || SUMMARY_MODEL_FETCH_TIMEOUT_MS);
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -2198,8 +2198,17 @@ async function sendSavedConfigToFrame(iframe, requestId) {
 }
 
 async function persistFramePanelConfig(config) {
+    const current = getSummaryPanelConfig();
     if (!hasExplicitDiscussionApiProvider(config?.discussionApi)
-        || !hasExplicitDiscussionApiProvider(getSummaryPanelConfig().discussionApi)) {
+        || !hasExplicitDiscussionApiProvider(current.discussionApi)) {
+        throw new Error('宿主配置版本不一致，未保存设置');
+    }
+    const profileChannels = ['summary', 'discussion'];
+    if (profileChannels.some(channel => Object.keys(current.apiProfiles?.[channel] || {}).length)
+        && !profileChannels.every(channel => {
+            const profiles = config.apiProfiles?.[channel];
+            return profiles && typeof profiles === 'object' && !Array.isArray(profiles);
+        })) {
         throw new Error('宿主配置版本不一致，未保存设置');
     }
     const previousVectorConfig = getVectorConfig();
@@ -3331,24 +3340,41 @@ async function handleFrameMessage(event) {
             }
             break;
 
-        case "FETCH_SUMMARY_MODELS":
+        case "FETCH_SUMMARY_MODELS": {
+            const { requestId } = data;
+            if (typeof requestId !== 'string' || !requestId || pendingUiModelFetches.has(requestId)) break;
+            const request = { iframe, controller: new AbortController() };
+            pendingUiModelFetches.set(requestId, request);
+            const reply = payload => {
+                if (pendingUiModelFetches.get(requestId) === request
+                    && document.getElementById('xiaobaix-story-summary-iframe') === iframe) {
+                    postToFrame({ requestId, ...payload });
+                }
+            };
             (async () => {
                 try {
-                    const models = await fetchSummaryModelsForUi(data);
-                    postToFrame({
-                        type: "SUMMARY_MODELS",
-                        requestId: data.requestId || "",
-                        models,
-                    });
-                } catch (e) {
-                    postToFrame({
+                    const models = await fetchSummaryModelsForUi(data, request.controller);
+                    reply({ type: "SUMMARY_MODELS", models });
+                } catch (error) {
+                    reply({
                         type: "SUMMARY_MODELS_ERROR",
-                        requestId: data.requestId || "",
-                        message: String(e?.message || e || "拉取模型失败"),
+                        message: String(error?.message || error || "拉取模型失败"),
                     });
+                } finally {
+                    if (pendingUiModelFetches.get(requestId) === request) pendingUiModelFetches.delete(requestId);
                 }
             })();
             break;
+        }
+
+        case "CANCEL_SUMMARY_MODELS": {
+            const request = pendingUiModelFetches.get(data.requestId);
+            if (request?.iframe === iframe) {
+                pendingUiModelFetches.delete(data.requestId);
+                request.controller.abort();
+            }
+            break;
+        }
 
         case "VECTOR_TEST_ONLINE":
             handleTestOnlineService(data.provider, data.config, data.target || "embedding");

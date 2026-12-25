@@ -6,7 +6,8 @@ import { EVENT_MEMORY_ROLES } from "./events.js";
 import { normalizeInjectionSettings } from './injection-settings.js';
 import { PROFILE_UPDATE_PROMPT } from './character-profiles.js';
 import { LORE_UPDATE_PROMPT } from './world-lore.js';
-import { getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig } from './discussion-api.js';
+import { matchesApiProfiles, normalizePanelApiSettings, normalizeSummaryApiConfig } from './api-profiles.js';
+import { getUnpersistedDiscussionApiFields } from './discussion-api.js';
 import { hasExplicitDiscussionApiProvider } from './panel-config-receipt.js';
 import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, getUnpersistedSummaryTriggerFields, normalizeSummaryTriggerSettings } from '../ui/trigger-settings.js';
 
@@ -459,8 +460,7 @@ function normalizeVectorConfig(rawVector = null) {
 
 function createDefaultSummaryPanelConfig() {
     const defaults = {
-        api: { provider: "st", url: "", key: "", model: "", modelCache: [] },
-        discussionApi: normalizeDiscussionApiConfig(),
+        ...normalizePanelApiSettings(),
         gen: { temperature: null, top_p: null, top_k: null, presence_penalty: null, frequency_penalty: null },
         trigger: {
             ...DEFAULT_SUMMARY_TRIGGER_SETTINGS,
@@ -499,7 +499,7 @@ function assertSummaryConfigPersisted(expected, actual) {
     }
 
     const expectedApi = expected?.api || {};
-    const actualApi = normalizeSummaryPanelConfig(actual).api;
+    const actualApi = normalizeSummaryApiConfig(actual.api);
     const fields = ["provider", "url", "key", "model"];
     for (const field of fields) {
         if (String(actualApi[field] ?? "") !== String(expectedApi[field] ?? "")) {
@@ -513,6 +513,9 @@ function assertSummaryConfigPersisted(expected, actual) {
         : ['provider'];
     if (unpersistedDiscussion.length) {
         throw new Error(`保存校验失败：讨论 API ${unpersistedDiscussion.map(field => discussionFieldLabels[field]).join("、")}未写入服务器`);
+    }
+    if (!matchesApiProfiles(expected, actual)) {
+        throw new Error("保存校验失败：备用 API 连接未写入服务器");
     }
 
     const triggerFieldLabels = { enabled: "开关", timing: "检查时机", interval: "触发间隔", delayFloors: "延迟楼层" };
@@ -545,8 +548,7 @@ function normalizeSummaryPanelConfig(rawConfig = null) {
         : {};
 
     const result = {
-        api: { ...defaults.api, ...(rawConfig.api || {}) },
-        discussionApi: normalizeDiscussionApiConfig(rawConfig.discussionApi),
+        ...normalizePanelApiSettings(rawConfig),
         gen: { ...defaults.gen, ...(rawConfig.gen || {}) },
         trigger: {
             ...defaults.trigger,
@@ -562,10 +564,6 @@ function normalizeSummaryPanelConfig(rawConfig = null) {
         vector: normalizeVectorConfig(rawConfig.vector || null),
     };
 
-    if (String(result.api.provider || "").toLowerCase() === "custom") {
-        result.api.provider = "openai";
-    }
-
     if (result.trigger.useStream === undefined) result.trigger.useStream = true;
     Object.assign(result.trigger, normalizeInjectionSettings(result.trigger));
     result.ui.hideSummarized = !!result.ui.hideSummarized;
@@ -576,7 +574,8 @@ function normalizeSummaryPanelConfig(rawConfig = null) {
 }
 
 function writeConfigToLocalStorage(config) {
-    localStorage.setItem(SUMMARY_CONFIG_LOCAL_STORAGE_KEY, JSON.stringify(config));
+    const { apiProfiles: _apiProfiles, ...localConfig } = config;
+    localStorage.setItem(SUMMARY_CONFIG_LOCAL_STORAGE_KEY, JSON.stringify(localConfig));
 }
 
 function setSummaryPanelConfigCache(config, { persistLocal = true } = {}) {
@@ -596,7 +595,8 @@ function ensureSummaryPanelConfigCache() {
         if (!raw) {
             return setSummaryPanelConfigCache(createDefaultSummaryPanelConfig(), { persistLocal: false });
         }
-        return setSummaryPanelConfigCache(JSON.parse(raw), { persistLocal: false });
+        const { apiProfiles: _apiProfiles, ...localConfig } = JSON.parse(raw);
+        return setSummaryPanelConfigCache(localConfig, { persistLocal: false });
     } catch {
         return setSummaryPanelConfigCache(createDefaultSummaryPanelConfig(), { persistLocal: false });
     }
@@ -610,12 +610,12 @@ export function saveSummaryPanelConfig(config) {
     try {
         summaryPanelConfigWriteRevision++;
         const normalized = setSummaryPanelConfigCache(config);
-        CommonSettingStorage.set(SUMMARY_CONFIG_KEY, normalized).catch((e) => {
-            xbLog.error(MODULE_ID, "保存面板配置失败", e);
+        CommonSettingStorage.set(SUMMARY_CONFIG_KEY, normalized).catch(() => {
+            xbLog.error(MODULE_ID, "保存面板配置失败");
         });
         return normalized;
-    } catch (e) {
-        xbLog.error(MODULE_ID, "保存面板配置失败", e);
+    } catch {
+        xbLog.error(MODULE_ID, "保存面板配置失败");
         return null;
     }
 }
@@ -638,12 +638,12 @@ export function saveVectorConfig(vectorCfg) {
         const parsed = ensureSummaryPanelConfigCache();
         parsed.vector = normalizeVectorConfig(vectorCfg || null);
         setSummaryPanelConfigCache(parsed);
-        CommonSettingStorage.set(SUMMARY_CONFIG_KEY, parsed).catch((e) => {
-            xbLog.error(MODULE_ID, "保存向量配置失败", e);
+        CommonSettingStorage.set(SUMMARY_CONFIG_KEY, parsed).catch(() => {
+            xbLog.error(MODULE_ID, "保存向量配置失败");
         });
         return cloneConfig(parsed.vector);
-    } catch (e) {
-        xbLog.error(MODULE_ID, "保存向量配置失败", e);
+    } catch {
+        xbLog.error(MODULE_ID, "保存向量配置失败");
         return null;
     }
 }

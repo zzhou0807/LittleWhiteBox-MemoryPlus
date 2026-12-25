@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import vm from 'node:vm';
 import { parse } from 'acorn';
+import { matchesApiProfiles, normalizePanelApiSettings, normalizeSummaryApiConfig } from '../data/api-profiles.js';
 import { PROFILE_UPDATE_PROMPT } from '../data/character-profiles.js';
 import { EVENT_MEMORY_ROLES } from '../data/events.js';
 import { normalizeInjectionSettings } from '../data/injection-settings.js';
-import { getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig, resolveDiscussionLlmApi } from '../data/discussion-api.js';
+import { getUnpersistedDiscussionApiFields, resolveDiscussionLlmApi } from '../data/discussion-api.js';
 import { hasExplicitDiscussionApiProvider, safePanelConfigSaveError } from '../data/panel-config-receipt.js';
 import { LORE_UPDATE_PROMPT } from '../data/world-lore.js';
 import {
@@ -27,19 +29,24 @@ function setupConfigReadback(readback, read = snapshot => snapshot) {
     let cached = null;
     let written;
     const configApi = vm.runInNewContext(
-        `${configModuleBody}\n({ getSummaryPanelConfig, getVectorConfig, saveSummaryPanelConfigVerified,
+        `${configModuleBody}\n({ getSummaryPanelConfig, getVectorConfig, saveSummaryPanelConfig, saveVectorConfig, saveSummaryPanelConfigVerified,
           readSummaryPanelConfigFromServer, applySummaryPanelConfigSnapshot, loadConfigFromServer })`,
         {
             structuredClone, PROFILE_UPDATE_PROMPT, EVENT_MEMORY_ROLES, LORE_UPDATE_PROMPT, normalizeInjectionSettings,
-            getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig, hasExplicitDiscussionApiProvider,
+            getUnpersistedDiscussionApiFields, hasExplicitDiscussionApiProvider,
+            matchesApiProfiles, normalizePanelApiSettings, normalizeSummaryApiConfig,
             DEFAULT_SUMMARY_TRIGGER_SETTINGS, getUnpersistedSummaryTriggerFields, normalizeSummaryTriggerSettings,
-            xbLog: { info() {}, warn() {} },
+            xbLog: { info() {}, warn() {}, error() {} },
             localStorage: {
                 getItem: () => cached,
                 setItem: (_key, json) => { calls.push('cache'); cached = json; },
             },
             CommonSettingStorage: {
                 get: async () => read(structuredClone(written)),
+                set: async (key, config) => {
+                    assert.equal(key, 'storySummaryPanelConfig');
+                    written = structuredClone(config);
+                },
                 setAndSave: async (key, config, options) => {
                     assert.equal(key, 'storySummaryPanelConfig');
                     assert.equal(options.silent, false);
@@ -55,7 +62,7 @@ function setupConfigReadback(readback, read = snapshot => snapshot) {
             },
         },
     );
-    return { ...configApi, calls, getWritten: () => written };
+    return { ...configApi, calls, getWritten: () => written, getLocal: () => JSON.parse(cached) };
 }
 
 test('旧开关、枚举和整数能迁移；坏值不会启用自动总结或清除默认延迟', () => {
@@ -87,7 +94,7 @@ test('真实保存调用绕过旧缓存回读，兼容等价的旧字符串并�
 });
 
 test('服务器仍返回旧自动总结配置时，四个字段分别失败且无法污染此前缓存', async () => {
-    const request = { api: { key: 'fixture-secret-not-for-errors', model: 'fixture-model' }, trigger: {
+    const request = { api: { provider: 'openai', key: 'fixture-secret-not-for-errors', model: 'fixture-model' }, trigger: {
         enabled: true, timing: 'after_ai', interval: 14, delayFloors: 0,
     } };
     for (const [field, staleValue, label] of [
@@ -130,7 +137,7 @@ test('旧 manual 在实际保存路径仍迁移为停用，而不是启用新模
 
 test('原有 API 回读校验继续生效且不泄露值', async () => {
     const config = setupConfigReadback(saved => ({ ...saved, api: { ...saved.api, key: 'fixture-old-secret' } }));
-    await assert.rejects(config.saveSummaryPanelConfigVerified({ api: { key: 'fixture-new-secret' } }), {
+    await assert.rejects(config.saveSummaryPanelConfigVerified({ api: { provider: 'openai', key: 'fixture-new-secret' } }), {
         message: '保存校验失败：API key 未写入服务器',
     });
 });
@@ -148,13 +155,14 @@ const hostPanelCode = parse(hostSource, { ecmaVersion: 'latest', sourceType: 'mo
     .filter(node => hostNames.has(node.id?.name))
     .map(node => hostSource.slice(node.start, node.end)).join('\n');
 
-function setupHost(config, changeVectorConfig) {
+function setupHost(config, changeVectorConfig, fetchSummaryModelsForUi) {
     const posted = [];
     const iframe = {};
     const noop = () => {};
     const host = vm.createContext({
         ...config, changeVectorConfig, hasExplicitDiscussionApiProvider, safePanelConfigSaveError,
         panelConfigLoadSeq: 0, panelConfigSaveSeq: 0, panelConfigSaveInFlight: null,
+        pendingUiModelFetches: new Map(), AbortController, fetchSummaryModelsForUi,
         document: { getElementById: () => iframe }, isTrustedMessage: () => true,
         postToFrame: message => posted.push(structuredClone(message)), BUILTIN_SUMMARY_PROMPTS: {},
         MODULE_ID: 'fixture', xbLog: { warn: noop, error: noop }, autoSummary: { resume: noop },
@@ -164,6 +172,7 @@ function setupHost(config, changeVectorConfig) {
     });
     vm.runInContext(hostPanelCode, host);
     return { ...host, posted, reload: id => host.sendSavedConfigToFrame(iframe, id),
+        handle: data => host.handleFrameMessage({ data }),
         save: (id, cfg) => host.handleFrameMessage({ data: { type: 'SAVE_PANEL_CONFIG', requestId: id, config: cfg } }) };
 }
 
@@ -228,4 +237,82 @@ test('cancelled vector transition and omitted discussion readback cannot report 
         assert.equal(host.posted.at(-1).config, undefined);
     }
     assert.equal(config.getSummaryPanelConfig().discussionApi.provider, 'summary');
+});
+
+const savedConnections = {
+    summary: { openai: { url: 'https://summary.invalid/v1', key: 'fixture-summary-backup', model: 'fixture-summary' } },
+    discussion: { openai: { url: 'https://discussion.invalid/v1', key: 'fixture-discussion-backup', model: 'fixture-discussion' } },
+};
+
+test('host restores inactive connections from server and keeps them through grouped, vector-only and UI saves without a local copy', async () => {
+    const config = setupConfigReadback(saved => saved);
+    const transitions = [];
+    const host = setupHost(config, async (reason, apply) => {
+        transitions.push(reason);
+        const previousVectorConfig = config.getVectorConfig();
+        return { previousVectorConfig, result: await apply() };
+    });
+    await host.save('initial', { api: { provider: 'st' }, discussionApi: { provider: 'summary' }, apiProfiles: savedConnections });
+    assert.equal(host.posted.at(-1).success, true);
+    assert.deepEqual(config.getWritten().apiProfiles, savedConnections);
+
+    await host.save('grouped-vector', { ...config.getSummaryPanelConfig(), vector: { enabled: true } });
+    assert.equal(host.posted.at(-1).success, true);
+    assert.deepEqual(transitions, ['panel-save']);
+    config.saveVectorConfig({ enabled: false });
+    config.saveSummaryPanelConfig({ ...config.getSummaryPanelConfig(), ui: { hideSummarized: false } });
+    assert.deepEqual(config.getWritten().apiProfiles, savedConnections);
+    assert.equal(config.getLocal().apiProfiles, undefined);
+    assert.doesNotMatch(JSON.stringify(config.getLocal()), /fixture-(?:summary|discussion)-backup/);
+
+    const fresh = setupConfigReadback(saved => saved, () => config.getWritten());
+    const freshHost = setupHost(fresh);
+    await freshHost.reload('fresh');
+    assert.deepEqual(freshHost.posted.at(-1).config.apiProfiles, savedConnections);
+    assert.equal(fresh.getLocal().apiProfiles, undefined);
+    const { apiProfiles: _apiProfiles, ...oldFrameConfig } = fresh.getSummaryPanelConfig();
+    const writesBefore = fresh.calls.filter(call => call === 'write').length;
+    await freshHost.save('old-frame', oldFrameConfig);
+    assert.equal(fresh.calls.filter(call => call === 'write').length, writesBefore);
+    assert.deepEqual(freshHost.posted.at(-1), {
+        type: 'PANEL_CONFIG_SAVE_RESULT', requestId: 'old-frame', success: false, error: '宿主配置版本不一致，未保存设置',
+    });
+    assert.deepEqual(fresh.getSummaryPanelConfig().apiProfiles, savedConnections);
+});
+
+test('missing or stale inactive fields fail server readback without confirming the draft or returning credentials', async () => {
+    for (const mutate of [
+        ({ apiProfiles: _apiProfiles, ...legacy }) => legacy,
+        saved => ({ ...saved, apiProfiles: { ...saved.apiProfiles, discussion: {} } }),
+        saved => ({ ...saved, apiProfiles: { ...saved.apiProfiles, summary: savedConnections.summary } }),
+    ]) {
+        const config = setupConfigReadback(mutate);
+        const host = setupHost(config);
+        const previouslyConfirmed = config.getSummaryPanelConfig();
+        const editedProfiles = structuredClone(savedConnections);
+        editedProfiles.summary.openai.key = '';
+        await host.save('rejected', { api: { provider: 'st' }, discussionApi: { provider: 'summary' }, apiProfiles: editedProfiles });
+        assert.deepEqual(host.posted.at(-1), {
+            type: 'PANEL_CONFIG_SAVE_RESULT', requestId: 'rejected', success: false, error: '保存校验失败：备用 API 连接未写入服务器',
+        });
+        assert.deepEqual(config.calls, ['write', 'clear', 'read']);
+        assert.deepEqual(config.getSummaryPanelConfig(), previouslyConfirmed);
+    }
+});
+
+test('cancelling a model-list request aborts it and suppresses its late response without touching the other request', async () => {
+    const inFlight = new Map();
+    const config = setupConfigReadback(saved => saved);
+    const host = setupHost(config, undefined, ({ requestId }, controller) => new Promise(resolve => {
+        inFlight.set(requestId, { controller, resolve });
+    }));
+    await host.handle({ type: 'FETCH_SUMMARY_MODELS', requestId: 'summary' });
+    await host.handle({ type: 'FETCH_SUMMARY_MODELS', requestId: 'discussion' });
+    await host.handle({ type: 'CANCEL_SUMMARY_MODELS', requestId: 'summary' });
+    assert.equal(inFlight.get('summary').controller.signal.aborted, true);
+    assert.equal(inFlight.get('discussion').controller.signal.aborted, false);
+    inFlight.get('summary').resolve(['stale']);
+    inFlight.get('discussion').resolve(['current']);
+    await setImmediate();
+    assert.deepEqual(host.posted, [{ type: 'SUMMARY_MODELS', requestId: 'discussion', models: ['current'] }]);
 });

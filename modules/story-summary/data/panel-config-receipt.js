@@ -1,3 +1,4 @@
+import { matchesApiProfiles } from './api-profiles.js';
 import { getUnpersistedDiscussionApiFields, normalizeDiscussionApiConfig } from './discussion-api.js';
 import { getUnpersistedSummaryTriggerFields } from '../ui/trigger-settings.js';
 
@@ -15,6 +16,7 @@ export function safePanelConfigSaveError(message) {
         new RegExp(`^(?:保存校验失败：)?服务器未写入自动总结的${triggerFields}(?:、${triggerFields})*(?:，请重试)?$`),
         new RegExp(`^保存校验失败：讨论 API ${discussionFields}(?:、${discussionFields})*未写入服务器$`),
         /^保存校验失败：API (?:provider|url|key|model) 未写入服务器$/,
+        /^保存校验失败：备用 API 连接未写入服务器$/,
         /^保存后读取配置失败(?:，请重试)?$/,
         /^配置切换已取消，未保存设置$/,
         /^上一次保存仍在处理中$/,
@@ -26,6 +28,7 @@ export function safePanelConfigSaveError(message) {
 export function matchesPanelConfigReceipt(expected, receipt) {
     if (!receipt || !hasExplicitDiscussionApiProvider(receipt.discussionApi)) return false;
     if (getUnpersistedDiscussionApiFields(expected.discussionApi, receipt.discussionApi).length) return false;
+    if (!matchesApiProfiles(expected, receipt)) return false;
     if (getUnpersistedSummaryTriggerFields(expected.trigger, receipt.trigger).length) return false;
 
     const apiFields = ['provider', 'url', 'key', 'model'];

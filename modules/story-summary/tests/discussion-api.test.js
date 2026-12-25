@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { parseHTML } from 'linkedom';
+import { normalizePanelApiSettings } from '../data/api-profiles.js';
 import {
     getUnpersistedDiscussionApiFields,
     normalizeDiscussionApiConfig,
@@ -68,6 +69,7 @@ test('plot and memory discussion controllers route requests through discussionAp
     const config = {
         api: { provider: 'openai', url: 'https://summary.invalid', key: 'sk-summary', model: 'summary-model' },
         discussionApi: { provider: 'google', url: 'https://discuss.invalid/v1beta', key: 'sk-discuss-key', model: 'gemini-discuss' },
+        apiProfiles: { summary: { claude: { key: 'fixture-summary-backup' } }, discussion: { openai: { key: 'fixture-discussion-backup' } } },
         gen: { temperature: 0.3 },
         trigger: { useStream: false },
     };
@@ -125,6 +127,7 @@ test('plot and memory discussion controllers route requests through discussionAp
         }
     }
     assert.equal(receivedApis.length, 8);
+    assert.doesNotMatch(JSON.stringify({ receivedApis, posted }), /fixture-(?:summary|discussion)-backup/);
 });
 
 const html = await readFile(new URL('../story-summary.html', import.meta.url), 'utf8');
@@ -322,10 +325,259 @@ test('legacy initial load defaults to summary; missing, mismatched and timed out
     });
 });
 
+function settingsFixture({ byId, fromHost, sent }) {
+    return {
+        open: () => byId('btn-settings').onclick(),
+        cancel: () => byId('settings-cancel').onclick(),
+        choose(prefix, provider) {
+            const select = byId(`${prefix}-provider`);
+            select.value = provider;
+            select.onchange({ target: select });
+        },
+        connection(prefix) {
+            return {
+                url: byId(`${prefix}-url`).value,
+                key: byId(`${prefix}-key`).value,
+                model: byId(`${prefix}-model-text`).value,
+            };
+        },
+        fill(prefix, { url, key, model }) {
+            byId(`${prefix}-url`).value = url;
+            byId(`${prefix}-key`).value = key;
+            byId(`${prefix}-model-text`).value = model;
+        },
+        save() {
+            const done = byId('settings-save').onclick();
+            const request = sent.at(-1);
+            assert.equal(request.type, 'SAVE_PANEL_CONFIG');
+            return { done, request };
+        },
+        acknowledge({ request }, config = request.config) {
+            fromHost('PANEL_CONFIG_SAVE_RESULT', { requestId: request.requestId, success: true, config });
+        },
+    };
+}
+
+const summaryOpenAi = { url: 'https://summary.invalid/proxy/v1', key: 'fixture-summary-key', model: 'summary-model' };
+const discussionOpenAi = { url: 'https://discussion.invalid/v3', key: 'fixture-discussion-key', model: 'discussion-model' };
+const blankConnection = { url: '', key: '', model: '' };
+
+test('legacy migration preserves only clearly attributed flat connections, and never restores an active key from a duplicate', () => {
+    const active = normalizePanelApiSettings({
+        api: { provider: ' CUSTOM ', ...summaryOpenAi },
+        discussionApi: { provider: 'CLAUDE', ...discussionOpenAi, key: '' },
+        apiProfiles: { discussion: { claude: discussionOpenAi, st: summaryOpenAi } },
+    });
+    assert.deepEqual(active, {
+        api: { provider: 'openai', ...summaryOpenAi, modelCache: [] },
+        discussionApi: { provider: 'claude', ...discussionOpenAi, key: '', modelCache: [] },
+        apiProfiles: { summary: {}, discussion: {} },
+    });
+    for (const provider of [undefined, 'unsupported', 'st', 'summary']) {
+        const unattributed = normalizePanelApiSettings({
+            api: { provider, ...summaryOpenAi }, discussionApi: { provider, ...discussionOpenAi },
+        });
+        assert.deepEqual(unattributed.api, { provider: 'st', ...blankConnection, modelCache: [] });
+        assert.deepEqual(unattributed.discussionApi, { provider: provider === 'st' ? 'st' : 'summary', ...blankConnection, modelCache: [] });
+        assert.deepEqual(unattributed.apiProfiles, { summary: {}, discussion: {} });
+        assert.deepEqual(resolveDiscussionLlmApi({ ...unattributed, discussionApi: { provider: 'summary' } }),
+            { provider: 'st', ...blankConnection });
+    }
+});
+
+test('summary and discussion restore independent drafts by provider, preserving both typed and fetched models', async () => {
+    await withIframeFixture(async fixture => {
+        const { byId, fromHost, sent } = fixture;
+        const settings = settingsFixture(fixture);
+        fromHost('LOAD_PANEL_CONFIG', { config: {
+            api: { provider: 'custom', ...summaryOpenAi, model: '' },
+            discussionApi: { provider: 'custom', ...discussionOpenAi },
+        } });
+        settings.open();
+        assert.equal(byId('api-provider').value, 'openai');
+        assert.equal(byId('discussion-api-provider').value, 'openai');
+        byId('btn-connect').onclick();
+        const fetchRequest = sent.at(-1);
+        assert.equal(fetchRequest.apiKey, summaryOpenAi.key);
+        assert.doesNotMatch(JSON.stringify(fetchRequest), /fixture-discussion-key|apiProfiles/);
+        fromHost('SUMMARY_MODELS', { requestId: fetchRequest.requestId, models: ['fixture-first', 'fixture-selected'] });
+        const modelSelect = byId('api-model-select');
+        assert.equal(modelSelect.value, 'fixture-first');
+        modelSelect.value = 'fixture-selected';
+        modelSelect.onchange({ target: modelSelect });
+
+        settings.choose('api', 'google');
+        assert.deepEqual(settings.connection('api'), { ...blankConnection, url: 'https://generativelanguage.googleapis.com' });
+        assert.equal(byId('api-model-select-row').classList.contains('hidden'), true);
+        const summaryGoogle = { ...summaryOpenAi, url: '', key: 'fixture-google-key', model: 'typed-google' };
+        settings.fill('api', summaryGoogle);
+        settings.choose('api', 'claude');
+        assert.deepEqual(settings.connection('api'), { ...blankConnection, url: 'https://api.anthropic.com' });
+        settings.choose('api', 'google');
+        assert.deepEqual(settings.connection('api'), summaryGoogle);
+        assert.deepEqual(settings.connection('discussion-api'), discussionOpenAi);
+
+        byId('discussion-api-key-toggle').onclick();
+        settings.choose('discussion-api', 'claude');
+        assert.equal(byId('discussion-api-key').type, 'password');
+        assert.equal(byId('discussion-api-key-toggle').textContent, '显示');
+        const discussionClaude = { ...discussionOpenAi, key: 'fixture-claude-key', model: 'typed-claude' };
+        settings.fill('discussion-api', discussionClaude);
+        settings.choose('discussion-api', 'summary');
+        settings.choose('api', 'st');
+        for (const prefix of ['api', 'discussion-api']) {
+            assert.deepEqual(settings.connection(prefix), blankConnection);
+            assert.equal(byId(`${prefix}-key-row`).classList.contains('hidden'), true);
+        }
+        settings.choose('api', 'openai');
+        settings.choose('discussion-api', 'openai');
+        assert.deepEqual(settings.connection('api'), { ...summaryOpenAi, model: 'fixture-selected' });
+        assert.deepEqual(settings.connection('discussion-api'), discussionOpenAi);
+        settings.choose('discussion-api', 'claude');
+        assert.deepEqual(settings.connection('discussion-api'), discussionClaude);
+    });
+});
+
+test('both route-only selections save blank active APIs and a fresh iframe restores provider settings from confirmed profiles', async () => {
+    let serverConfig;
+    await withIframeFixture(async fixture => {
+        const { fromHost, byId, sent } = fixture;
+        const settings = settingsFixture(fixture);
+        fromHost('LOAD_PANEL_CONFIG', { config: {
+            api: { provider: 'openai', ...summaryOpenAi }, discussionApi: { provider: 'openai', ...discussionOpenAi },
+        } });
+        settings.open();
+        settings.choose('api', 'st');
+        settings.choose('discussion-api', 'st');
+        const stSave = settings.save();
+        assert.deepEqual(stSave.request.config.discussionApi, { provider: 'st', ...blankConnection, modelCache: [] });
+        settings.acknowledge(stSave);
+        assert.equal(await stSave.done, true);
+        settings.cancel();
+        settings.open();
+        assert.equal(byId('discussion-api-provider').value, 'st');
+        settings.choose('discussion-api', 'summary');
+        const saved = settings.save();
+        serverConfig = saved.request.config;
+        assert.deepEqual(serverConfig.api, { provider: 'st', ...blankConnection, modelCache: [] });
+        assert.deepEqual(serverConfig.discussionApi, { provider: 'summary', ...blankConnection, modelCache: [] });
+        assert.deepEqual(serverConfig.apiProfiles, { summary: { openai: summaryOpenAi }, discussion: { openai: discussionOpenAi } });
+        settings.acknowledge(saved);
+        assert.equal(await saved.done, true);
+        settings.cancel();
+        byId('btn-generate').onclick();
+        assert.equal(sent.at(-1).type, 'REQUEST_GENERATE');
+        assert.doesNotMatch(JSON.stringify(sent.at(-1)), /fixture-(?:summary|discussion)-key|apiProfiles/);
+    });
+
+    await withIframeFixture(async fixture => {
+        const { byId, fromHost } = fixture;
+        const settings = settingsFixture(fixture);
+        fromHost('LOAD_PANEL_CONFIG', { config: serverConfig });
+        settings.open();
+        assert.equal(byId('api-provider').value, 'st');
+        assert.equal(byId('discussion-api-provider').value, 'summary');
+        settings.choose('api', 'openai');
+        settings.choose('discussion-api', 'openai');
+        assert.deepEqual(settings.connection('api'), summaryOpenAi);
+        assert.deepEqual(settings.connection('discussion-api'), discussionOpenAi);
+    });
+});
+
+test('channel changes and close discard in-flight model lists, and cancel never commits either draft', async () => {
+    await withIframeFixture(async fixture => {
+        const { byId, fromHost, sent } = fixture;
+        const settings = settingsFixture(fixture);
+        fromHost('LOAD_PANEL_CONFIG', { config: {
+            api: { provider: 'openai', ...summaryOpenAi }, discussionApi: { provider: 'openai', ...discussionOpenAi },
+        } });
+        settings.open();
+        byId('btn-connect').onclick();
+        const switched = sent.at(-1);
+        byId('btn-discussion-connect').onclick();
+        const other = sent.at(-1);
+        settings.choose('api', 'google');
+        assert.equal(sent.at(-1).type, 'CANCEL_SUMMARY_MODELS');
+        assert.equal(sent.at(-1).requestId, switched.requestId);
+        assert.equal(byId('btn-discussion-connect').disabled, true);
+        settings.choose('api', 'openai');
+        fromHost('SUMMARY_MODELS', { requestId: switched.requestId, models: ['wrong-summary'] });
+        assert.equal(byId('api-model-select-row').classList.contains('hidden'), true);
+        byId('btn-connect').onclick();
+        const closing = sent.at(-1);
+        settings.fill('api', { ...summaryOpenAi, model: 'discard-summary' });
+        settings.fill('discussion-api', { ...discussionOpenAi, model: 'discard-discussion' });
+        settings.cancel();
+        assert.equal(sent.at(-1).type, 'SETTINGS_CLOSED');
+        assert.deepEqual(sent.slice(-3, -1).map(message => [message.type, message.requestId]), [
+            ['CANCEL_SUMMARY_MODELS', closing.requestId], ['CANCEL_SUMMARY_MODELS', other.requestId],
+        ]);
+        assert.deepEqual(settings.connection('api'), blankConnection);
+        assert.deepEqual(settings.connection('discussion-api'), blankConnection);
+        settings.open();
+        fromHost('SUMMARY_MODELS', { requestId: closing.requestId, models: ['late-summary'] });
+        fromHost('SUMMARY_MODELS_ERROR', { requestId: other.requestId, message: 'late-discussion' });
+        assert.deepEqual(settings.connection('api'), summaryOpenAi);
+        assert.deepEqual(settings.connection('discussion-api'), discussionOpenAi);
+        assert.equal(byId('api-model-select-row').classList.contains('hidden'), true);
+        assert.equal(byId('discussion-api-connect-status').textContent, '');
+    });
+});
+
+test('iframe rejects a receipt missing backups, then a confirmed manual key clear survives switching and reopening', async () => {
+    await withIframeFixture(async fixture => {
+        const { byId, fromHost } = fixture;
+        const settings = settingsFixture(fixture);
+        fromHost('LOAD_PANEL_CONFIG', { config: {
+            api: { provider: 'openai', ...summaryOpenAi },
+            discussionApi: { provider: 'summary' },
+            apiProfiles: { discussion: { openai: discussionOpenAi } },
+        } });
+        settings.open();
+        settings.choose('discussion-api', 'openai');
+        byId('api-key').value = '';
+        byId('discussion-api-key').value = '';
+        settings.choose('discussion-api', 'summary');
+        const missing = settings.save();
+        const { apiProfiles: _apiProfiles, ...oldReceipt } = missing.request.config;
+        settings.acknowledge(missing, oldReceipt);
+        assert.equal(await missing.done, false);
+        assert.match(byId('settings-save-status').textContent, /回执不完整/);
+        settings.cancel();
+        settings.open();
+        settings.choose('discussion-api', 'openai');
+        assert.deepEqual(settings.connection('api'), summaryOpenAi);
+        assert.deepEqual(settings.connection('discussion-api'), discussionOpenAi);
+
+        byId('api-key').value = '';
+        byId('discussion-api-key').value = '';
+        settings.choose('discussion-api', 'summary');
+        const cleared = settings.save();
+        assert.equal(cleared.request.config.api.key, '');
+        assert.equal(cleared.request.config.apiProfiles.summary.openai, undefined);
+        assert.equal(cleared.request.config.apiProfiles.discussion.openai.key, '');
+        settings.cancel();
+        settings.open();
+        assert.equal(byId('api-key').disabled, true);
+        assert.equal(byId('discussion-api-provider').disabled, true);
+        settings.acknowledge(cleared);
+        assert.equal(await cleared.done, true);
+        assert.equal(byId('api-key').disabled, false);
+        assert.equal(byId('api-key').value, '');
+        settings.cancel();
+        settings.open();
+        settings.choose('api', 'google');
+        settings.choose('api', 'openai');
+        settings.choose('discussion-api', 'openai');
+        assert.deepEqual(settings.connection('api'), { ...summaryOpenAi, key: '' });
+        assert.deepEqual(settings.connection('discussion-api'), { ...discussionOpenAi, key: '' });
+    });
+});
+
 test('both themes share a stacked mobile password control without inline or global button overrides', async () => {
     const { document } = parseHTML(html);
     const link = document.querySelector('link[href^="memory-enhancements.css"]');
-    assert.equal(link.getAttribute('href'), 'memory-enhancements.css?v=memory.12');
+    assert.equal(link.getAttribute('href'), 'memory-enhancements.css?v=memory.13');
     const css = await readFile(new URL(link.getAttribute('href'), new URL('../story-summary.html', import.meta.url)), 'utf8');
     for (const prefix of ['discussion-api', 'l0-api', 'embedding-api', 'rerank-api']) {
         const input = document.getElementById(`${prefix}-key`);

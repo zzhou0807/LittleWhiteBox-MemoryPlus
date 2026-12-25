@@ -7,8 +7,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <title>剧情总结 · Story Summary</title>
-    <link rel="stylesheet" href="story-summary.css?v=memory.12">
-    <link rel="stylesheet" href="memory-enhancements.css?v=memory.12">
+    <link rel="stylesheet" href="story-summary.css?v=memory.13">
+    <link rel="stylesheet" href="memory-enhancements.css?v=memory.13">
     <style>
         #xb-frame-boot {
             position: fixed;
@@ -68,7 +68,7 @@
         <header>
             <div>
                 <h1 style="user-select: none;">剧情<span>总结</span></h1>
-                <div class="subtitle">Story Summary · Memory+ 12 · 人物底稿 / 世界观设定 / 剧情时间卡</div>
+                <div class="subtitle">Story Summary · Memory+ 13 · 人物底稿 / 世界观设定 / 剧情时间卡</div>
             </div>
             <div class="stats">
                 <div class="stat">
@@ -312,6 +312,7 @@
                     <!-- API Config & Gen Params Combined -->
                     <div class="settings-section">
                         <div class="settings-section-title">API 配置</div>
+                        <div class="settings-hint">各渠道分别记住地址、密钥和模型。点击「保存」也会保留已切走的配置；清空密钥后保存可删除该渠道的密钥。</div>
                         <div class="settings-row">
                             <div class="settings-field">
                                 <label>渠道</label>
@@ -404,7 +405,7 @@
                         </div>
                         <div class="settings-section-divider" style="margin: 18px 0 12px; border-top: 1px solid var(--bdr);"></div>
                         <div class="settings-section-title" id="discussion-api-settings">AI 讨论专用 API（剧情时间卡 / 人物档案 / 世界观）</div>
-                        <div class="settings-hint" style="margin-bottom: 10px;">默认沿用上方总结 API；如需为 AI 讨论单独指定接口地址、API KEY 与模型，可在此切换渠道并保存。</div>
+                        <div class="settings-hint" style="margin-bottom: 10px;">默认沿用总结 API。讨论各渠道的地址、密钥和模型单独记住，保存时也保留切走的配置；清空密钥后保存可删除。</div>
                         <div class="settings-row">
                             <div class="settings-field">
                                 <label for="discussion-api-provider">讨论渠道</label>
@@ -1291,7 +1292,7 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js" onerror="document.querySelector('#xb-frame-boot .xb-frame-boot-text').textContent = '加载失败，请刷新重试';"></script>
-    <script type="module" src="story-summary-ui.js?v=memory.12" onerror="document.querySelector('#xb-frame-boot .xb-frame-boot-text').textContent = '加载失败，请刷新重试';"></script>
+    <script type="module" src="story-summary-ui.js?v=memory.13" onerror="document.querySelector('#xb-frame-boot .xb-frame-boot-text').textContent = '加载失败，请刷新重试';"></script>
     <!-- Confirm Modal -->
     <div class="modal" id="confirm-modal">
         <div class="modal-bg" id="confirm-backdrop"></div>
