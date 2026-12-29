@@ -99,7 +99,7 @@ import { buildIncrementalSlice, runSummaryGeneration } from "./generate/generato
 import { createAutoSummary } from "./generate/auto-summary.js";
 import { createSummaryGenerationCancelledError, generatePlotCompletion } from "./generate/llm.js";
 import { createPlotDiscussionController } from "./generate/plot-discussion.js";
-import { createMemoryDiscussionController } from "./generate/memory-discussion.js";
+import { createMemoryDiscussionController } from "./generate/memory-discussion.js?v=memory.14";
 
 // vector service
 import { embed, getEngineFingerprint, testOnlineService } from "./vector/utils/embedder.js";
@@ -192,7 +192,7 @@ import { invalidateLexicalIndex, warmupIndex, removeDocumentsByFloor, addEventDo
 
 const MODULE_ID = "storySummary";
 const messageButtonOwnership = createMessageButtonOwnership();
-const iframePath = `${extensionFolderPath}/modules/story-summary/story-summary.html?v=memory.13`;
+const iframePath = `${extensionFolderPath}/modules/story-summary/story-summary.html?v=memory.14`;
 const VALID_SECTIONS = ["keywords", "events", "characters", "arcs", "facts", "profiles", "lore", "plotCards"];
 const MESSAGE_EVENT = "message";
 const SUMMARY_MODEL_FETCH_PROVIDERS = new Set(["openai"]);

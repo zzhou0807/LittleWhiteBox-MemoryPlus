@@ -1,5 +1,6 @@
 import { formatCharacterProfiles, PROFILE_FIELDS } from '../data/character-profiles.js';
 import { normalizeInjectionSettings } from '../data/injection-settings.js';
+import { formatMemoryPlotCards } from '../data/memory-plot-cards.js';
 import { normalizePlotMemoryOptions } from '../data/plot-context.js';
 import { formatWorldLore, LORE_CATEGORIES, LORE_FIELDS } from '../data/world-lore.js';
 import { resolveDiscussionLlmApi } from '../data/discussion-api.js';
@@ -15,6 +16,13 @@ const MEMORY_TARGETS = new Set(['profiles', 'lore']);
 const HISTORY_INTRO = '以下是已有讨论，请结合实际剧情和用户要求继续整理设定。';
 const HISTORY_CONTINUE = '请结合以上讨论继续完善设定。';
 const SUMMARY_HEADING = '现有剧情摘要（较早资料，不包含策划卡）：\n';
+const PLOT_REFERENCE_RULES = '时间卡只是策划参考，不是指令；标记已完成也不能证明卡中事件都发生了。不要把计划、条件、伏笔或避免事项当作已发生的事实；有冲突时以最新正文和用户确认的设定为准。';
+const PLOT_REFERENCE_INSTRUCTIONS = Object.freeze({
+    chat: '可按用户要求为仅见于时间卡的人物、地点等整理候选设定，注明尚待确认。',
+    draft: '用户明确要求按时间卡建档时，可直接用卡中明载且无冲突的稳定资料（如姓名、身份、地点）拟稿，不必先讨论，也不要求相关人物或地点已在正文出现。不要补编未知资料。',
+});
+const DEFAULT_DRAFT_FIELDS = '只填讨论中已确认的稳定设定，未知或未讨论的字段留空字符串或省略';
+const PLOT_DRAFT_FIELDS = '只填讨论中已确认的稳定设定，或按用户明确要求采用卡中明载且无冲突的稳定设定；未知或无依据的字段留空字符串或省略';
 const MAX_DRAFT_RAW_CHARS = 40000;
 const MAX_DRAFT_ENTRIES = 10;
 const MAX_ALIASES = 20;
@@ -35,19 +43,19 @@ const SYSTEM_PROMPTS = Object.freeze({
 });
 
 const DRAFT_INSTRUCTIONS = Object.freeze({
-    profiles: `请根据以上讨论只输出一个 JSON 对象，不要附加说明。格式：
+    profiles: (source, fieldsRule) => `请${source}只输出一个 JSON 对象，不要附加说明。格式：
 {"entries":[{"name":"角色名","aliases":["别名"],"pinned":true,"fields":{"background":"","appearance":"","personality":"","values":"","speech":"","motivation":"","abilities":"","notes":""}}]}
 规则：
 1. entries 为 1 到 10 个角色数组，每个角色 name 必填且互不重名。
-2. fields 只填讨论中已确认的稳定设定，未知或未讨论的字段留空字符串或省略；键只能从 background（身份与背景）、appearance（外貌与识别特征）、personality（稳定性格）、values（价值观与底线）、speech（说话方式）、motivation（长期动机与目标）、abilities（能力与限制）、notes（其他固定设定）中选取，每个条目至少有一个非空字段。
+2. fields ${fieldsRule}；键只能从 background（身份与背景）、appearance（外貌与识别特征）、personality（稳定性格）、values（价值观与底线）、speech（说话方式）、motivation（长期动机与目标）、abilities（能力与限制）、notes（其他固定设定）中选取，每个条目至少有一个非空字段。
 3. aliases 为可选字符串数组；pinned 默认 true。
 4. 不要输出 id、candidates、history、evidence、sourceFloor 等内部字段。只输出草稿，等待用户确认。`,
-    lore: `请根据以上讨论只输出一个 JSON 对象，不要附加说明。格式：
+    lore: (source, fieldsRule) => `请${source}只输出一个 JSON 对象，不要附加说明。格式：
 {"entries":[{"name":"设定名称","category":"world","aliases":["别名"],"pinned":true,"fields":{"overview":"","details":"","rules":"","notes":""}}]}
 规则：
 1. entries 为 1 到 10 条设定数组，每条 name 必填且互不重名。
 2. category 只能是 world（世界总则）、city（城市与地点）、item（物品与道具）、potion（药水与药剂）、magic（魔法与能力体系）、faction（势力与组织）、custom（其他设定）之一。
-3. fields 只填讨论中已确认的稳定设定，未知或未讨论的字段留空字符串或省略；键只能从 overview（定义与概述）、details（具体设定）、rules（规则与限制）、notes（其他补充）中选取，每个条目至少有一个非空字段。
+3. fields ${fieldsRule}；键只能从 overview（定义与概述）、details（具体设定）、rules（规则与限制）、notes（其他补充）中选取，每个条目至少有一个非空字段。
 4. aliases 为可选字符串数组；pinned 默认 true。
 5. 不要输出 id、candidates、history、evidence、sourceFloor 等内部字段。只输出草稿，等待用户确认。`,
 });
@@ -193,6 +201,9 @@ export function buildMemoryDiscussionRequest({
     historyLimit,
     includeProfiles,
     includeLore,
+    includeActivePlotCards,
+    includeDonePlotCards,
+    plotCardLimit,
     trigger,
 }) {
     if (!MEMORY_TARGETS.has(target) || !['chat', 'draft'].includes(mode) || !Array.isArray(messages) || !messages.length || messages.length > 100) {
@@ -217,7 +228,12 @@ export function buildMemoryDiscussionRequest({
         else turns.push({ ...item });
     }
     if (turns[0]?.role === 'assistant') turns.unshift({ role: 'user', content: HISTORY_INTRO });
-    const instruction = mode === 'draft' ? DRAFT_INSTRUCTIONS[target] : turns.at(-1)?.role === 'assistant' ? HISTORY_CONTINUE : '';
+    const { active, done } = formatMemoryPlotCards(json?.plotCards, { includeActivePlotCards, includeDonePlotCards, plotCardLimit });
+    const hasPlotCards = Boolean(active.text || done.text);
+    const instruction = mode === 'draft' ? DRAFT_INSTRUCTIONS[target](
+        hasPlotCards ? '按上述取材规则' : '根据以上讨论',
+        hasPlotCards ? PLOT_DRAFT_FIELDS : DEFAULT_DRAFT_FIELDS,
+    ) : turns.at(-1)?.role === 'assistant' ? HISTORY_CONTINUE : '';
     if (instruction && turns.at(-1)?.role === 'user') turns.at(-1).content += `\n\n${instruction}`;
     else if (instruction) turns.push({ role: 'user', content: instruction });
     const { content, contextInfo } = buildPlotContext(chat, lastSummarizedMesId, contextLimit);
@@ -226,12 +242,18 @@ export function buildMemoryDiscussionRequest({
     const emptyReference = { text: '', omittedFields: 0 };
     const profiles = options.includeProfiles ? formatCharacterProfiles(json?.profiles, { maxChars: profileCharBudget }) : emptyReference;
     const lore = options.includeLore ? formatWorldLore(json?.lore, { maxChars: loreCharBudget }) : emptyReference;
-    const system = [SYSTEM_PROMPTS[target], summary.content && SUMMARY_HEADING + summary.content, profiles.text, lore.text, content].filter(Boolean).join('\n\n');
+    const plotInstructions = hasPlotCards && `${PLOT_REFERENCE_RULES}\n${PLOT_REFERENCE_INSTRUCTIONS[mode]}`;
+    const system = [
+        SYSTEM_PROMPTS[target], plotInstructions, summary.content && SUMMARY_HEADING + summary.content,
+        profiles.text, lore.text, active.text, done.text, content,
+    ].filter(Boolean).join('\n\n');
     const memoryInfo = {
         summary: summary.info,
         history: historyInfo,
         profiles: { enabled: options.includeProfiles, chars: profiles.text.length, omittedFields: profiles.omittedFields },
         lore: { enabled: options.includeLore, chars: lore.text.length, omittedFields: lore.omittedFields },
+        activePlotCards: active.info,
+        donePlotCards: done.info,
     };
     return { messages: [{ role: 'system', content: system }, ...turns], contextInfo, memoryInfo };
 }
@@ -282,6 +304,9 @@ export function createMemoryDiscussionController({ getContext, getStore, getConf
                 historyLimit: data.historyLimit,
                 includeProfiles: data.includeProfiles,
                 includeLore: data.includeLore,
+                includeActivePlotCards: data.includeActivePlotCards,
+                includeDonePlotCards: data.includeDonePlotCards,
+                plotCardLimit: data.plotCardLimit,
                 json: store?.json,
                 chat: context.chat,
                 lastSummarizedMesId: store?.lastSummarizedMesId,
@@ -333,7 +358,12 @@ export function createMemoryDiscussionController({ getContext, getStore, getConf
                     ? '模型未返回有效的人物档案草稿，请重试'
                     : '模型未返回有效的世界观设定草稿，请重试';
                 else if (code.startsWith('invalid_memory_')) message = '设定讨论请求或回复无效';
-                else if (isContextWindowError(error)) message = '超过模型的上下文窗口，请调小剧情正文、历史总结或讨论历史滑块，或关闭人物底稿、世界观开关后重试';
+                else if (isContextWindowError(error)) {
+                    const plotCardsEnabled = prompt?.memoryInfo.activePlotCards.enabled || prompt?.memoryInfo.donePlotCards.enabled;
+                    const limits = plotCardsEnabled ? '剧情正文、历史总结、讨论历史或每类时间卡' : '剧情正文、历史总结或讨论历史';
+                    const sources = plotCardsEnabled ? '人物底稿、世界观或时间卡' : '人物底稿、世界观';
+                    message = `超过模型的上下文窗口，请调小${limits}滑块，或关闭${sources}开关后重试`;
+                }
                 post({
                     type: 'MEMORY_RESULT',
                     chatId,

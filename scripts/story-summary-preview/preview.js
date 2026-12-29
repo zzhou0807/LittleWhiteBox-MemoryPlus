@@ -249,6 +249,9 @@ window.addEventListener('message', event => {
                         historyLimit: data.historyLimit,
                         includeProfiles: data.includeProfiles,
                         includeLore: data.includeLore,
+                        includeActivePlotCards: data.includeActivePlotCards,
+                        includeDonePlotCards: data.includeDonePlotCards,
+                        plotCardLimit: data.plotCardLimit,
                         trigger: config.trigger,
                     });
                     result.contextInfo = contextInfo;

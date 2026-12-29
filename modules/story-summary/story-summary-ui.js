@@ -13,7 +13,7 @@ import {
     createMemoryDiscussionSession,
     mountMemoryDiscussionPanel,
     resetMemoryDiscussionSession,
-} from './ui/memory-discussion-panel.js';
+} from './ui/memory-discussion-panel.js?v=memory.14';
 import { mountPlotCards } from './ui/plot-cards.js';
 import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSummaryTriggerSettings } from './ui/trigger-settings.js';
 
@@ -2974,8 +2974,8 @@ import { DEFAULT_SUMMARY_TRIGGER_SETTINGS, formatAutoSummaryStatus, normalizeSum
         // === THEME SWITCHER ===
         (function () {
             const STORAGE_KEY = 'xb-theme-alt';
-            const standard = 'story-summary.css?v=memory.13';
-            const alt = 'story-summary-a.css?v=memory.13';
+            const standard = 'story-summary.css?v=memory.14';
+            const alt = 'story-summary-a.css?v=memory.14';
             const CSS_MAP = { default: standard, dark: standard, neo: alt, 'neo-dark': alt };
             const link = document.querySelector('link[rel="stylesheet"]');
             const sel = document.getElementById('theme-select');

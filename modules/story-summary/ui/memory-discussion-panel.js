@@ -1,4 +1,5 @@
 import { PROFILE_FIELDS } from '../data/character-profiles.js';
+import { MEMORY_PLOT_CARDS_RANGE, normalizeMemoryPlotCardLimit } from '../data/memory-plot-cards.js';
 import {
     DEFAULT_PLOT_CONTEXT_LIMIT,
     MAX_PLOT_CONTEXT_LIMIT,
@@ -145,6 +146,16 @@ function memorySourceStats(info) {
     return stats;
 }
 
+function plotCardSourceStats(info) {
+    if (!isStatsObject(info) || typeof info.enabled !== 'boolean') return [];
+    if (!info.enabled) return ['未开启'];
+    const stats = ['已开启'];
+    if (isContextCount(info.count)) stats.push(`${contextNumber.format(info.count)} 张`);
+    stats.push(...memoryBudgetStats(info, MEMORY_PLOT_CARDS_RANGE, []));
+    if (isContextCount(info.omitted) && info.omitted > 0) stats.push(`略过 ${contextNumber.format(info.omitted)} 张`);
+    return stats;
+}
+
 function defaultSettingsFor(target) {
     const config = TARGET_CONFIG[target];
     return {
@@ -153,6 +164,9 @@ function defaultSettingsFor(target) {
         historyLimit: PLOT_HISTORY_RANGE.defaultValue,
         includeProfiles: config.defaultIncludeProfiles,
         includeLore: config.defaultIncludeLore,
+        includeActivePlotCards: false,
+        includeDonePlotCards: false,
+        plotCardLimit: MEMORY_PLOT_CARDS_RANGE.defaultValue,
     };
 }
 
@@ -249,20 +263,40 @@ export function mountMemoryDiscussionPanel(container, {
         historyLimit => normalizePlotMemoryOptions({ historyLimit }).historyLimit,
         `优先当前问题，最多最近 ${discussionMessageLimit} 条消息。`,
     );
-    const ranges = [context, summary, history];
+    const plotCards = createRangeControl(
+        prefix,
+        'plot-cards',
+        '每类时间卡上限',
+        MEMORY_PLOT_CARDS_RANGE,
+        normalizeMemoryPlotCardLimit,
+        '进行中、已完成各用一份额度（含分类标题）；超出额度的卡片整张略过。',
+    );
+    const ranges = [context, summary, history, plotCards];
     const rangesGroup = element('div', 'plot-memory-ranges');
-    rangesGroup.append(...ranges.map(range => range.group));
+    rangesGroup.append(context.group, summary.group, history.group);
 
     const sourcesHelpId = `${prefix}-sources-help`;
     const profilesSource = createSourceControl(`${prefix}-include-profiles`, sourcesHelpId, '读取人物底稿');
     const loreSource = createSourceControl(`${prefix}-include-lore`, sourcesHelpId, '读取世界观设定');
-    const sources = [profilesSource, loreSource];
     const sourcesGroup = element('div', 'plot-memory-sources');
-    sourcesGroup.append(...sources.map(source => source.label));
+    sourcesGroup.append(profilesSource.label, loreSource.label);
     const sourcesHelp = element('p', 'memory-muted', '仅附带已确认的常驻内容，各自沿用注入设置的预算。');
     sourcesHelp.id = sourcesHelpId;
-    settingsBody.append(contextHelp, rangesGroup, sourcesGroup, sourcesHelp);
+
+    const plotCardsHelpId = `${prefix}-plot-cards-sources-help`;
+    const activePlotSource = createSourceControl(`${prefix}-include-active-plot-cards`, plotCardsHelpId, '读取进行中时间卡');
+    const donePlotSource = createSourceControl(`${prefix}-include-done-plot-cards`, plotCardsHelpId, '读取已完成时间卡');
+    const sources = [profilesSource, loreSource, activePlotSource, donePlotSource];
+    const plotCardsSources = element('div', 'plot-memory-sources');
+    plotCardsSources.append(activePlotSource.label, donePlotSource.label);
+    const plotCardsHelp = element('p', 'memory-muted', '仅附带当前聊天已保存的卡片（包括未来内容）；不读取已暂停的卡片。时间卡是策划参考，不代表事件已经发生。');
+    plotCardsHelp.id = plotCardsHelpId;
+    settingsBody.append(contextHelp, rangesGroup, sourcesGroup, sourcesHelp, plotCardsSources, plotCardsHelp, plotCards.group);
     memorySettings.append(element('summary', '', '讨论资料设置 · 上限与来源'), settingsBody);
+
+    function updatePlotCardLimitVisibility() {
+        plotCards.group.hidden = !activePlotSource.input.checked && !donePlotSource.input.checked;
+    }
 
     const syncSettingsToSession = () => {
         activeSession.settings = {
@@ -271,7 +305,11 @@ export function mountMemoryDiscussionPanel(container, {
             historyLimit: history.read(),
             includeProfiles: profilesSource.input.checked,
             includeLore: loreSource.input.checked,
+            includeActivePlotCards: activePlotSource.input.checked === true,
+            includeDonePlotCards: donePlotSource.input.checked === true,
+            plotCardLimit: plotCards.read(),
         };
+        updatePlotCardLimitVisibility();
     };
     for (const range of ranges) range.input.addEventListener('input', syncSettingsToSession);
     for (const source of sources) source.input.addEventListener('change', syncSettingsToSession);
@@ -321,6 +359,10 @@ export function mountMemoryDiscussionPanel(container, {
         history.set(current.historyLimit);
         profilesSource.input.checked = Boolean(current.includeProfiles);
         loreSource.input.checked = Boolean(current.includeLore);
+        activePlotSource.input.checked = current.includeActivePlotCards === true;
+        donePlotSource.input.checked = current.includeDonePlotCards === true;
+        plotCards.set(current.plotCardLimit);
+        updatePlotCardLimitVisibility();
     }
 
     function setRestartConfirmation(visible) {
@@ -400,6 +442,8 @@ export function mountMemoryDiscussionPanel(container, {
             ['讨论记忆', memoryBudgetStats(statsInfo.history, PLOT_HISTORY_RANGE, [['count', '消息']], historyWindowOmitted)],
             ['人物底稿', memorySourceStats(statsInfo.profiles)],
             ['世界观设定', memorySourceStats(statsInfo.lore)],
+            ['进行中时间卡', plotCardSourceStats(statsInfo.activePlotCards)],
+            ['已完成时间卡', plotCardSourceStats(statsInfo.donePlotCards)],
         ].filter(([, stats]) => stats.length);
         if (!sourcesList.length) return;
         const lines = element('div', 'plot-memory-readout');
@@ -556,6 +600,9 @@ export function mountMemoryDiscussionPanel(container, {
             mode,
             messages: copy(activeSession.messages.slice(-discussionMessageLimit)),
             contextLimit: activeSession.settings.contextLimit,
+            includeActivePlotCards: activeSession.settings.includeActivePlotCards,
+            includeDonePlotCards: activeSession.settings.includeDonePlotCards,
+            plotCardLimit: activeSession.settings.plotCardLimit,
             ...memoryOptions,
         });
     }

@@ -577,7 +577,7 @@ test('iframe rejects a receipt missing backups, then a confirmed manual key clea
 test('both themes share a stacked mobile password control without inline or global button overrides', async () => {
     const { document } = parseHTML(html);
     const link = document.querySelector('link[href^="memory-enhancements.css"]');
-    assert.equal(link.getAttribute('href'), 'memory-enhancements.css?v=memory.13');
+    assert.equal(link.getAttribute('href'), 'memory-enhancements.css?v=memory.14');
     const css = await readFile(new URL(link.getAttribute('href'), new URL('../story-summary.html', import.meta.url)), 'utf8');
     for (const prefix of ['discussion-api', 'l0-api', 'embedding-api', 'rerank-api']) {
         const input = document.getElementById(`${prefix}-key`);
